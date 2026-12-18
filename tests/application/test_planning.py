@@ -1,0 +1,249 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime
+from uuid import uuid4
+
+import pytest
+
+from dnoscanner.application.planning import PlanningService, PlanningSignals
+from dnoscanner.domain.budget import BudgetAccount, Usage
+from dnoscanner.domain.coverage import CoverageRecord, ObservationBounds, WebCoverageCell
+from dnoscanner.domain.engagement import Engagement, Goal, Scope, Workspace
+from dnoscanner.domain.errors import InvariantViolation
+from dnoscanner.domain.execution import ActionSpec, Intent
+from dnoscanner.domain.hypothesis import Hypothesis
+from dnoscanner.domain.ids import AssetId, EngagementId, EvidenceId, new_id
+from dnoscanner.domain.planning import CompletionStatus, PlanningState, RecoveryAction
+from dnoscanner.infrastructure.persistence.memory import InMemoryState, InMemoryUnitOfWork
+from dnoscanner.ports.agents import PlannerProposal, PlanningContext
+
+
+class FixedClock:
+    def __init__(self, value: datetime) -> None:
+        self._value = value
+
+    def now(self) -> datetime:
+        return self._value
+
+
+class FakeAgent:
+    def __init__(self, proposals: list[PlannerProposal]) -> None:
+        self._proposals = proposals
+        self.contexts: list[PlanningContext] = []
+
+    async def plan(self, context: PlanningContext) -> PlannerProposal:
+        self.contexts.append(context)
+        return self._proposals.pop(0) if self._proposals else PlannerProposal()
+
+
+async def setup(
+    scope: Scope,
+    now: datetime,
+    agent: FakeAgent,
+    engagement_id: EngagementId | None = None,
+):
+    state = InMemoryState()
+    workspace = Workspace.create("client")
+    engagement = Engagement.create(workspace.id, "shop", scope, created_at=now)
+    engagement = engagement.with_goals((Goal.create("Goal", "Proof"),), now).mark_ready(now).start(now)
+    if engagement_id is not None:
+        engagement = replace(engagement, id=engagement_id)
+    budget = BudgetAccount.create(engagement.id, Usage(actions=20), created_at=now)
+    async with InMemoryUnitOfWork(state) as uow:
+        await uow.workspaces.add(workspace.id, workspace)
+        await uow.engagements.add(workspace.id, engagement)
+        await uow.budgets.add(workspace.id, budget)
+        await uow.commit()
+    service = PlanningService(lambda: InMemoryUnitOfWork(state), FixedClock(now), agent)
+    return state, service, workspace, engagement, budget
+
+
+def make_intent(engagement_id: EngagementId, asset_id: AssetId, now: datetime, number: int = 1) -> Intent:
+    return Intent.propose(
+        engagement_id,
+        ActionSpec.create("probe", "local", {"number": number}),
+        (asset_id,),
+        created_at=now,
+    )
+
+
+def make_hypothesis(engagement_id: EngagementId, asset_id: AssetId, now: datetime) -> Hypothesis:
+    return Hypothesis.create(
+        engagement_id,
+        "Role bypass",
+        (asset_id,),
+        "user_a",
+        "authorization",
+        "cross_role",
+        (),
+        "Replay",
+        "Object returned",
+        "Access denied",
+        created_at=now,
+    )
+
+
+@pytest.mark.asyncio
+async def test_empty_planner_is_blocker_not_success(scope: Scope, now: datetime) -> None:
+    agent = FakeAgent([])
+    _, service, workspace, engagement, _ = await setup(scope, now, agent)
+
+    result = await service.run_round(
+        workspace.id,
+        engagement.id,
+        actor="planner",
+        correlation_id=uuid4(),
+    )
+
+    assert result.decision.status == CompletionStatus.BLOCKED
+    assert result.recovery is not None and result.recovery.action == RecoveryAction.ASK_OPERATOR
+    assert result.planner_called
+    assert not result.accepted_intent_ids
+
+
+@pytest.mark.asyncio
+async def test_planning_dedups_and_skips_unchanged_state(scope: Scope, now: datetime, asset_id: AssetId) -> None:
+    hypothesis = make_hypothesis(engagement_id := EngagementId(new_id()), asset_id, now)
+    intent = make_intent(engagement_id, asset_id, now)
+    agent = FakeAgent([PlannerProposal(hypotheses=(hypothesis, hypothesis), intents=(intent, intent))])
+    _, service, workspace, engagement, _ = await setup(scope, now, agent, engagement_id)
+
+    result = await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
+    assert len(result.accepted_intent_ids) == 1
+    assert result.duplicate_count == 2
+    assert len(agent.contexts) == 1
+
+    unchanged = await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
+    assert not unchanged.planner_called
+    assert len(agent.contexts) == 1
+
+
+@pytest.mark.asyncio
+async def test_planning_accepts_at_most_four_intents(scope: Scope, now: datetime, asset_id: AssetId) -> None:
+    engagement_id = EngagementId(new_id())
+    proposals = [make_intent(engagement_id, asset_id, now, number) for number in range(6)]
+    agent = FakeAgent([PlannerProposal(intents=tuple(proposals))])
+    _, service, workspace, engagement, _ = await setup(scope, now, agent, engagement_id)
+
+    result = await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
+
+    assert len(result.accepted_intent_ids) == 4
+    assert result.duplicate_count == 2
+
+
+@pytest.mark.asyncio
+async def test_forced_rounds_without_facts_require_strategy_pivot(scope: Scope, now: datetime) -> None:
+    agent = FakeAgent([])
+    state, service, workspace, engagement, _ = await setup(scope, now, agent)
+
+    for _ in range(3):
+        result = await service.run_round(
+            workspace.id,
+            engagement.id,
+            signals=PlanningSignals(force=True),
+            actor="planner",
+            correlation_id=uuid4(),
+        )
+
+    assert agent.contexts[-1].strategy == "alternative"
+    assert result.recovery is not None
+    planning_states = [record.value for record in state.records["planning"].values()]
+    assert len(planning_states) == 1
+    assert isinstance(planning_states[0], PlanningState)
+    assert planning_states[0].no_progress_rounds == 3
+
+
+@pytest.mark.asyncio
+async def test_goal_and_coverage_evidence_completes_without_llm(
+    scope: Scope,
+    now: datetime,
+    asset_id: AssetId,
+) -> None:
+    agent = FakeAgent([])
+    state, service, workspace, engagement, _ = await setup(scope, now, agent)
+    coverage = CoverageRecord.unexplored(
+        engagement.id, WebCoverageCell(asset_id, "/orders/1", "GET", "user_a", "authorization")
+    )
+    async with InMemoryUnitOfWork(state) as uow:
+        await uow.coverage.add(workspace.id, coverage)
+        await uow.commit()
+
+    first = await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
+    assert first.recovery is not None and first.recovery.action == RecoveryAction.COVER_GAP
+    planning = next(iter(state.records["planning"].values())).value
+    assert isinstance(planning, PlanningState)
+
+    evidence_id = EvidenceId(new_id())
+    covered = coverage.cover((evidence_id,), ObservationBounds(now, now))
+    async with InMemoryUnitOfWork(state) as uow:
+        await uow.coverage.save(workspace.id, covered, coverage.version)
+        await uow.commit()
+    await service.record_goal_proof(
+        workspace.id,
+        engagement.id,
+        planning.id,
+        planning.version,
+        engagement.goals[0].id,
+        (evidence_id,),
+    )
+
+    completed = await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
+
+    assert completed.decision.status == CompletionStatus.COMPLETED
+    assert not completed.planner_called
+    assert len(agent.contexts) == 1
+
+
+@pytest.mark.asyncio
+async def test_planner_cannot_write_another_engagement(scope: Scope, now: datetime, asset_id: AssetId) -> None:
+    hypothesis = make_hypothesis(EngagementId(new_id()), asset_id, now)
+    agent = FakeAgent([PlannerProposal(hypotheses=(hypothesis,))])
+    _, service, workspace, engagement, _ = await setup(scope, now, agent)
+
+    with pytest.raises(InvariantViolation, match="another engagement"):
+        await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
+
+
+@pytest.mark.asyncio
+async def test_shadow_mode_records_telemetry_without_domain_mutations(
+    scope: Scope,
+    now: datetime,
+    asset_id: AssetId,
+) -> None:
+    engagement_id = EngagementId(new_id())
+    agent = FakeAgent(
+        [
+            PlannerProposal(
+                hypotheses=(make_hypothesis(engagement_id, asset_id, now),),
+                intents=(make_intent(engagement_id, asset_id, now),),
+                model_id="shadow-test",
+            )
+        ]
+    )
+    state, _, workspace, engagement, _ = await setup(scope, now, agent, engagement_id)
+    from dnoscanner.application.planning import PlanningService
+
+    service = PlanningService(
+        lambda: InMemoryUnitOfWork(state),
+        FixedClock(now),
+        agent,
+        shadow_mode=True,
+    )
+    result = await service.run_round(
+        workspace.id,
+        engagement.id,
+        actor="shadow",
+        correlation_id=uuid4(),
+    )
+
+    assert result.shadow
+    assert result.planner_called
+    assert not result.accepted_intent_ids
+    assert result.proposal_hypotheses == 1 and result.proposal_intents == 1
+    assert result.telemetry is not None and result.telemetry.shadow
+    assert not state.records.get("hypothesis")
+    assert not state.records.get("intent")
+    assert not state.records.get("planning")
+    event = next(item for item in state.events if item.event_type == "planning.shadow_completed")
+    assert event.payload["model_id"] == "shadow-test"

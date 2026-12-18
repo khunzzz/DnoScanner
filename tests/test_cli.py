@@ -1,0 +1,78 @@
+from __future__ import annotations
+
+from click.testing import CliRunner
+
+from dnoscanner import __version__
+from dnoscanner.cli import cli
+
+
+def test_version() -> None:
+    result = CliRunner().invoke(cli, ["--version"])
+
+    assert result.exit_code == 0
+    assert result.output.strip() == f"dnoscanner, version {__version__}"
+
+
+def test_model_doctor_does_not_expose_api_key(monkeypatch) -> None:
+    from dnoscanner.settings import get_settings
+
+    monkeypatch.setenv("DNOSCANNER_AGENTS__ENABLED", "true")
+    monkeypatch.setenv("DNOSCANNER_AGENTS__KIND", "kimi-subscription")
+    monkeypatch.setenv("DNOSCANNER_AGENTS__MODEL", "k3.1-pro")
+    monkeypatch.setenv("DNOSCANNER_AGENTS__API_KEY", "private-key")
+    monkeypatch.setenv("DNOSCANNER_AGENTS__ALLOW_TARGET_DATA", "true")
+    get_settings.cache_clear()
+    result = CliRunner().invoke(cli, ["model", "doctor"])
+    get_settings.cache_clear()
+
+    assert result.exit_code == 0
+    assert "kimi-subscription" in result.output
+    assert "private-key" not in result.output
+
+
+def test_freehand_help() -> None:
+    result = CliRunner().invoke(cli, ["freehand", "run", "--help"])
+
+    assert result.exit_code == 0
+    assert "--authorized" in result.output
+
+
+def test_plan_round_help() -> None:
+    result = CliRunner().invoke(cli, ["plan", "round", "--help"])
+
+    assert result.exit_code == 0
+    assert "--shadow" in result.output
+
+
+def test_sandbox_help() -> None:
+    result = CliRunner().invoke(cli, ["sandbox", "run", "--help"])
+
+    assert result.exit_code == 0
+    assert "--backend" in result.output
+
+
+def test_browser_capture_help() -> None:
+    result = CliRunner().invoke(cli, ["browser", "capture", "--help"])
+
+    assert result.exit_code == 0
+    assert "--trace" in result.output
+
+
+def test_web_analysis_help() -> None:
+    result = CliRunner().invoke(cli, ["web", "analyze-js", "--help"])
+
+    assert result.exit_code == 0
+    assert "--source-map" in result.output
+
+
+def test_doctor() -> None:
+    result = CliRunner().invoke(cli, ["doctor"])
+
+    assert result.exit_code == 0
+    assert result.output.strip() == "DnoScanner runtime is ready"
+
+
+def test_knowledge_and_domain_pack_help() -> None:
+    for command in (["knowledge", "search", "--help"], ["domain-pack", "install", "--help"]):
+        result = CliRunner().invoke(cli, command)
+        assert result.exit_code == 0

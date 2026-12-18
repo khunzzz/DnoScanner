@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+import pytest_asyncio
+from temporalio.contrib.pydantic import pydantic_data_converter
+from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import Worker
+
+from dnoscanner.composition import UnavailableVerifier, in_memory_core
+from dnoscanner.contracts.workflows import AutonomousWorkflowInput
+from dnoscanner.domain.budget import Usage
+from dnoscanner.domain.engagement import Engagement, Goal, Scope
+from dnoscanner.domain.execution import Action, ActionSpec, Intent, IntentState
+from dnoscanner.domain.ids import AssetId, ObservationId, new_id
+from dnoscanner.domain.planning import CompletionStatus
+from dnoscanner.infrastructure.persistence.memory import InMemoryUnitOfWork
+from dnoscanner.infrastructure.temporal.autonomous import AutonomousWorkflow
+from dnoscanner.ports.agents import PlannerProposal, PlanningContext
+from dnoscanner.ports.execution import ExecutorOutcome, ExecutorResult
+
+pytestmark = pytest.mark.integration
+
+
+class FixedClock:
+    def __init__(self, now: datetime) -> None:
+        self.value = now
+
+    def now(self) -> datetime:
+        return self.value
+
+
+class OneIntentAgent:
+    def __init__(self, intent: Intent) -> None:
+        self.intent = intent
+
+    async def plan(self, context: PlanningContext) -> PlannerProposal:
+        if context.active_intents:
+            return PlannerProposal()
+        return PlannerProposal(intents=(self.intent,), model_id="test")
+
+
+class SuccessfulExecutor:
+    async def execute(self, action: Action, attempt: int, context=None) -> ExecutorResult:
+        return ExecutorResult(outcome=ExecutorOutcome.SUCCEEDED, observation_id=ObservationId(new_id()))
+
+
+@pytest_asyncio.fixture
+async def temporal_environment():
+    environment = await WorkflowEnvironment.start_time_skipping(
+        data_converter=pydantic_data_converter,
+        download_dest_dir=".tmp/temporal-test-server",
+    )
+    yield environment
+    await environment.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_autonomous_workflow_executes_and_completes_intent(
+    scope: Scope,
+    now: datetime,
+    temporal_environment: WorkflowEnvironment,
+) -> None:
+    engagement_id = new_id()
+    intent = Intent.propose(
+        engagement_id,
+        ActionSpec.create("probe", "local", {}),
+        (AssetId(new_id()),),
+        created_at=now,
+    )
+    core = in_memory_core(
+        Path(".tmp/autonomous-artifacts"),
+        FixedClock(now),
+        SuccessfulExecutor(),
+        OneIntentAgent(intent),
+        UnavailableVerifier(),
+    )
+    workspace = await core.engagements.create_workspace("client", actor="operator", correlation_id=uuid4())
+    engagement = Engagement.create(workspace.id, "lab", scope, created_at=now)
+    engagement = engagement.with_goals((Goal.create("goal", "proof"),), now).mark_ready(now).start(now)
+    engagement = replace(engagement, id=intent.engagement_id)
+    async with InMemoryUnitOfWork(core.state) as uow:
+        await uow.engagements.add(workspace.id, engagement)
+        await uow.commit()
+    budget = await core.actions.create_budget(
+        workspace.id,
+        engagement.id,
+        Usage(actions=10),
+        actor="operator",
+        correlation_id=uuid4(),
+    )
+    input = AutonomousWorkflowInput(
+        workspace_id=workspace.id,
+        engagement_id=engagement.id,
+        budget_id=budget.id,
+        round_interval_seconds=1,
+        max_rounds=2,
+    )
+    async with Worker(
+        temporal_environment.client,
+        task_queue="autonomous-test",
+        workflows=list(core.workflows()),
+        activities=list(core.activity_handlers()),
+    ):
+        handle = await temporal_environment.client.start_workflow(
+            AutonomousWorkflow.run,
+            input,
+            id=f"autonomous-{uuid4()}",
+            task_queue="autonomous-test",
+        )
+        result = await handle.result()
+
+    assert result.rounds == 2
+    assert result.completed_intents == 1
+    assert result.state == CompletionStatus.BLOCKED
+    async with InMemoryUnitOfWork(core.state) as uow:
+        completed = await uow.intents.get(workspace.id, intent.id)
+        assert completed is not None and completed.state == IntentState.COMPLETED
+        await uow.commit()
