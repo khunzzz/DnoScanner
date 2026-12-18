@@ -23,6 +23,7 @@ from dnoscanner.domain.execution import Action, Intent, Observation
 from dnoscanner.domain.finding import Finding
 from dnoscanner.domain.graphs import DomainGraph, GraphKind
 from dnoscanner.domain.hypothesis import Hypothesis
+from dnoscanner.domain.identity import TestIdentity
 from dnoscanner.domain.knowledge import KnowledgeDocument, KnowledgeSource
 from dnoscanner.domain.ledger import ExecutionRecord
 from dnoscanner.domain.planning import PlanningState
@@ -287,6 +288,7 @@ class InMemoryUnitOfWork:
     domain_packs: AggregateRepository[DomainPack]
     knowledge_sources: AggregateRepository[KnowledgeSource]
     knowledge_documents: AggregateRepository[KnowledgeDocument]
+    identities: AggregateRepository[TestIdentity]
     executions: ExecutionRepository
     planning: AggregateRepository[PlanningState]
     actions: RecordRepository[Action]
@@ -319,6 +321,7 @@ class InMemoryUnitOfWork:
         self.domain_packs = InMemoryRepository[DomainPack](state, "domain_pack", True)
         self.knowledge_sources = InMemoryRepository[KnowledgeSource](state, "knowledge_source", True)
         self.knowledge_documents = InMemoryRepository[KnowledgeDocument](state, "knowledge_document", True)
+        self.identities = InMemoryRepository[TestIdentity](state, "identity", True)
         self.executions = InMemoryExecutionRepository(state)
         self.planning = InMemoryRepository[PlanningState](state, "planning", True)
         self.actions = InMemoryRepository[Action](state, "action", False)
@@ -382,6 +385,7 @@ class InMemoryUnitOfWork:
         self.domain_packs = InMemoryRepository[DomainPack](self._state, "domain_pack", True)
         self.knowledge_sources = InMemoryRepository[KnowledgeSource](self._state, "knowledge_source", True)
         self.knowledge_documents = InMemoryRepository[KnowledgeDocument](self._state, "knowledge_document", True)
+        self.identities = InMemoryRepository[TestIdentity](self._state, "identity", True)
         self.executions = InMemoryExecutionRepository(self._state)
         self.planning = InMemoryRepository[PlanningState](self._state, "planning", True)
         self.actions = InMemoryRepository[Action](self._state, "action", False)

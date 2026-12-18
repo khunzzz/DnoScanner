@@ -41,7 +41,7 @@ class PlanningContext(BaseModel):
     observations: tuple[ObservationView, ...] = ()
     artifact_slices: tuple[ArtifactSlice, ...] = ()
     sections: tuple[ContextSection, ...] = ()
-    compiler_version: str = "context-v1"
+    compiler_version: str = "context-v2"
     prompt_version: str = "planner-v1"
     context_hash: Fingerprint | None = None
     token_estimate: int = Field(0, ge=0)

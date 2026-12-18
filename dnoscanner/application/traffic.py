@@ -70,6 +70,7 @@ class TrafficService:
                     "scope_version": exchange.scope_version,
                     "session_version": exchange.session_version,
                     "evidence_ids": [str(item) for item in exchange.evidence_ids],
+                    "proxy_chain": list(exchange.proxy_chain),
                 },
             ),
         )

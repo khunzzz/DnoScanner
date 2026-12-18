@@ -18,6 +18,7 @@ from temporalio.worker import Worker
 
 from . import __version__
 from .application.analyst import EngagementAnalystService
+from .application.compaction import ContextCompactor
 from .application.errors import ApplicationError
 from .application.evaluation import compare_agent_modes
 from .application.freehand import FreehandService
@@ -26,9 +27,10 @@ from .application.offline import verify_evidence_package
 from .application.planning import PlanningResult, PlanningSignals
 from .composition import CoreContainer, postgres_web
 from .config import load_config
+from .contracts.mailbox import MailboxKind
 from .contracts.sandbox import NetworkProfile, SandboxBackend
 from .contracts.traffic import ReplayMode
-from .contracts.workflows import AutonomousWorkflowInput, IntentCompletion
+from .contracts.workflows import AutonomousControl, AutonomousWorkflowInput, IntentCompletion
 from .domain.budget import Usage
 from .domain.business import DomainPack
 from .domain.engagement import Engagement, EngagementState, Goal, Origin, Scope, TcpTarget
@@ -50,13 +52,20 @@ from .domain.secrets import SecretRef
 from .infrastructure.agents.analyst import PydanticAIAnalyst
 from .infrastructure.agents.factory import create_planner
 from .infrastructure.agents.freehand import PydanticAIFreehand
+from .infrastructure.browser.playwright import PlaywrightBrowserEngine
+from .infrastructure.caido.client import CaidoClient
 from .infrastructure.firecracker.provider import FirecrackerConfig
+from .infrastructure.http.transport import HttpxTransport
+from .infrastructure.mailbox.imap import IMAPProvider
+from .infrastructure.mailbox.mailpit import MailpitProvider
 from .infrastructure.postgres.migrator import PostgresMigrator
 from .infrastructure.temporal.autonomous import AutonomousWorkflow
 from .infrastructure.temporal.freehand import TemporalFreehandRunner
 from .infrastructure.temporal.workflows import IntentWorkflow
+from .ports.agents import PlanningContext
 from .ports.clock import SystemClock
 from .ports.freehand import FreehandResult
+from .ports.mailbox import MailboxProvider
 from .settings import CoreSettings, get_settings
 from .telemetry import redact_value
 
@@ -90,6 +99,37 @@ def _container(state: CliState, *, shadow: bool = False) -> CoreContainer:
     dsn = state.settings.database.dsn.get_secret_value()
     asyncio.run(PostgresMigrator(dsn).apply())
     firecracker = _firecracker_config(state)
+    mailbox: MailboxProvider | None = None
+    if state.settings.mailbox.enabled:
+        match state.settings.mailbox.kind:
+            case MailboxKind.MAILPIT:
+                mailbox = MailpitProvider(state.settings.mailbox.endpoint)
+            case MailboxKind.IMAP:
+                password = state.settings.mailbox.password
+                if password is None:
+                    raise ValueError("IMAP mailbox requires a password")
+                mailbox = IMAPProvider(
+                    state.settings.mailbox.endpoint,
+                    state.settings.mailbox.username,
+                    password.get_secret_value(),
+                )
+            case _:
+                raise ValueError("Unsupported mailbox provider")
+    caido = None
+    transport = None
+    if state.settings.caido.enabled:
+        token = state.settings.caido.token
+        caido = CaidoClient(
+            state.settings.caido.endpoint,
+            proxy_url=state.settings.caido.proxy_url,
+            token=token.get_secret_value() if token is not None else None,
+            timeout_seconds=state.settings.caido.timeout_seconds,
+            verify=state.settings.caido.verify_tls,
+        )
+        transport = HttpxTransport(
+            proxy_url=state.settings.caido.proxy_url,
+            verify=state.settings.caido.verify_tls,
+        )
     agents = None
     analyst = None
     if state.settings.agents.enabled:
@@ -100,11 +140,16 @@ def _container(state: CliState, *, shadow: bool = False) -> CoreContainer:
         state.settings.artifact_root,
         state.settings.vault_root,
         SystemClock(),
+        transport=transport,
         sandbox_proxy_image=state.settings.sandbox_proxy_image,
         firecracker=firecracker,
+        mailbox=mailbox,
+        registration_browser=PlaywrightBrowserEngine() if mailbox is not None else None,
+        email_domain=state.settings.mailbox.email_domain,
         agents=agents,
         analyst=analyst,
         shadow_mode=shadow,
+        caido_gateway=caido,
     )
 
 
@@ -335,6 +380,18 @@ def evaluation_compare(ctx: click.Context, freehand_path: Path, planning_path: P
     _emit(ctx, report)
 
 
+@evaluation.command("compact")
+@click.argument("context_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--output", type=click.Path(dir_okay=False, path_type=Path))
+@click.pass_context
+def evaluation_compact(ctx: click.Context, context_path: Path, output: Path | None) -> None:
+    context = PlanningContext.model_validate_json(context_path.read_bytes())
+    result = ContextCompactor().compact(context)
+    if output is not None:
+        output.write_text(result.context.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    _emit(ctx, result.metrics)
+
+
 @cli.group()
 def model() -> None:
     pass
@@ -355,6 +412,41 @@ def model_doctor(ctx: click.Context) -> None:
             "api_key_configured": config.api_key is not None,
         },
     )
+
+
+@cli.group()
+def caido() -> None:
+    pass
+
+
+@caido.command("doctor")
+@click.pass_context
+def caido_doctor(ctx: click.Context) -> None:
+    core = _container(_state(ctx))
+    if core.caido is None:
+        raise RuntimeError("Caido integration is disabled")
+    _emit(ctx, asyncio.run(core.caido.health()))
+
+
+@caido.group("findings")
+def caido_findings() -> None:
+    pass
+
+
+@caido_findings.command("export")
+@click.argument("finding_id", type=UUID)
+@click.option("--request-id", required=True, help="Caido request ID to associate with the finding")
+@click.pass_context
+def caido_finding_export(ctx: click.Context, finding_id: UUID, request_id: str) -> None:
+    state = _state(ctx)
+    workspace_id, engagement_id = _ids(state)
+    core = _container(state)
+    if core.caido is None:
+        raise RuntimeError("Caido integration is disabled")
+    result = asyncio.run(
+        core.caido.export_finding(workspace_id, engagement_id, FindingId(finding_id), request_id)
+    )
+    _emit(ctx, result)
 
 
 @cli.group()
@@ -1052,33 +1144,114 @@ def run_auto(ctx: click.Context, budget_id: UUID | None, interval: int, max_roun
 @run.command("pause")
 @click.pass_context
 def run_pause(ctx: click.Context) -> None:
-    asyncio.run(_run_control(ctx, "pause"))
+    asyncio.run(_run_control(ctx, AutonomousControl.PAUSE))
 
 
 @run.command("resume")
 @click.pass_context
 def run_resume(ctx: click.Context) -> None:
-    asyncio.run(_run_control(ctx, "resume"))
+    asyncio.run(_run_control(ctx, AutonomousControl.RESUME))
 
 
 @run.command("abort")
 @click.pass_context
 def run_abort(ctx: click.Context) -> None:
-    asyncio.run(_run_control(ctx, "abort"))
+    asyncio.run(_run_control(ctx, AutonomousControl.ABORT))
 
 
-async def _run_control(ctx: click.Context, operation: str) -> None:
+@run.command("watch")
+@click.option("--after", type=click.IntRange(0), default=0)
+@click.option("--interval", type=click.FloatRange(0.1, 60), default=1.0)
+@click.option("--once", is_flag=True, help="Emit one snapshot without starting the TUI")
+@click.pass_context
+def run_watch(ctx: click.Context, after: int, interval: float, once: bool) -> None:
+    state = _state(ctx)
+    workspace_id, engagement_id = _ids(state)
+    core = _container(state)
+    if once:
+        snapshot = asyncio.run(core.watch.poll(workspace_id, engagement_id, after=after))
+        _emit(ctx, snapshot)
+        return
+
+    async def execute() -> None:
+        from .infrastructure.temporal.control import TemporalWatchControl
+        from .infrastructure.textual.watch import WatchApp
+
+        client = await _temporal_client(state)
+        app = WatchApp(
+            core.watch,
+            workspace_id,
+            engagement_id,
+            control=TemporalWatchControl(client, engagement_id),
+            interval=interval,
+            after=after,
+        )
+        await app.run_async()
+
+    asyncio.run(execute())
+
+
+async def _run_control(ctx: click.Context, operation: AutonomousControl) -> None:
     state = _state(ctx)
     _, engagement_id = _ids(state)
     client = await _temporal_client(state)
     handle = client.get_workflow_handle(f"autonomous-{engagement_id}")
-    if operation == "pause":
-        result = await handle.execute_update(AutonomousWorkflow.pause)
-    elif operation == "resume":
-        result = await handle.execute_update(AutonomousWorkflow.resume)
-    else:
-        result = await handle.execute_update(AutonomousWorkflow.abort)
+    match operation:
+        case AutonomousControl.PAUSE:
+            result = await handle.execute_update(AutonomousWorkflow.pause)
+        case AutonomousControl.RESUME:
+            result = await handle.execute_update(AutonomousWorkflow.resume)
+        case AutonomousControl.ABORT:
+            result = await handle.execute_update(AutonomousWorkflow.abort)
+        case _:
+            raise ValueError(f"Unsupported autonomous control: {operation}")
     _emit(ctx, result)
+
+
+@cli.group()
+def register() -> None:
+    pass
+
+
+@register.command("run")
+@click.argument("url")
+@click.option("--budget", "budget_id", type=UUID, required=True)
+@click.option("--role", required=True)
+@click.option("--timeout", type=click.FloatRange(1, 3600), default=300)
+@click.option("--wait", is_flag=True)
+@click.pass_context
+def register_run(ctx: click.Context, url: str, budget_id: UUID, role: str, timeout: float, wait: bool) -> None:
+    state = _state(ctx)
+    workspace_id, engagement_id = _ids(state)
+    core = _container(state)
+
+    async def execute() -> dict[str, object]:
+        submission = await core.registration.create(
+            workspace_id,
+            engagement_id,
+            BudgetId(budget_id),
+            url,
+            role=role,
+            timeout_seconds=timeout,
+        )
+        client = await _temporal_client(state)
+        handle = await client.start_workflow(
+            IntentWorkflow.run,
+            submission.input,
+            id=submission.workflow_id,
+            task_queue=state.settings.temporal.task_queue,
+        )
+        output: dict[str, object] = {
+            "workflow_id": submission.workflow_id,
+            "action_id": str(submission.input.action.id),
+            "approval_required": True,
+        }
+        if wait:
+            result = await handle.result()
+            output["result"] = result.model_dump(mode="json")
+        return output
+
+    _emit(ctx, asyncio.run(execute()))
 
 
 @cli.group()

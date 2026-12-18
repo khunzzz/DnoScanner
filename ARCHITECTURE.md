@@ -1,6 +1,6 @@
 # DnoScanner Architecture
 
-Статус: реализованы core, web/browser, sandbox/scoped egress/Firecracker, autonomous/FreeHand modes, reporting/offline verification, Business Process Graph/DomainPacks и External Knowledge с citations. Следующий срез — adaptive auth, mailbox и automatic registration.
+Статус: реализованы core, web/browser, sandbox/scoped egress/Firecracker, autonomous/FreeHand modes, reporting/offline verification, BPG/DomainPacks, External Knowledge, adaptive registration с mailbox/OTP, Textual watch, Caido proxy/GraphQL integration и measured context compaction. Следующий срез — multi-tenant hardening, remote workers, restore drills и benchmark suite.
 
 ## 1. Цель
 
@@ -418,6 +418,8 @@ dnoscanner --workspace <workspace-id> --engagement <engagement-id> plan round --
 ```
 
 Shadow round пишет `planning.shadow_completed` с model/context/tokens metrics, но не создаёт hypotheses, intents и не изменяет PlanningState. Provider по умолчанию выключен.
+
+Context Compiler детерминированно объединяет повторные observations с сохранением всех source observation/evidence IDs и убирает artifact slices с повторным SHA-256. `ContextOptimization` измеряет фактические prompt bytes/tokens до и после, duration, observation/evidence reference recall и artifact-content recall. Метрики входят в planning events и OpenTelemetry; сохранённый контекст можно замерить через `dnoscanner eval compact ./context.json --output ./compact.json`.
 
 Provider profiles поддерживают local, OpenRouter, DeepSeek, GLM и Kimi, включая Kimi Code и GLM Coding Plan subscriptions. Remote providers требуют `DNOSCANNER_AGENTS__ALLOW_TARGET_DATA=true`; API key передаётся как SecretStr. Официальные subscription endpoints: [Kimi Code](https://www.kimi.com/code/docs/en/) и [GLM Coding Plan](https://docs.bigmodel.cn/cn/coding-plan/tool/others). OpenRouter использует [OpenAI-compatible API](https://openrouter.ai/docs/guides/features/compatibility).
 
@@ -868,6 +870,18 @@ allocate identity/mailbox
 
 CAPTCHA/WebAuthn/anti-bot challenge не обходится автоматически: используется operator takeover. Регистрация ограничена rate limits и разрешёнными domains. Созданные аккаунты попадают в cleanup ledger.
 
+Реализованы Mailpit и IMAP mailbox adapters, deterministic MIME/OTP/link parsing, IdentityFactory и side-effecting `registration.run` через IntentWorkflow. Registration Browser заполняет form, вызывает mailbox challenge, принимает только in-scope confirmation links и импортирует storage state в Session Broker. Identity сохраняет cleanup status.
+
+```bash
+export DNOSCANNER_MAILBOX__ENABLED=true
+export DNOSCANNER_MAILBOX__KIND=mailpit
+export DNOSCANNER_MAILBOX__ENDPOINT=http://127.0.0.1:8025
+dnoscanner --workspace <workspace-id> --engagement <engagement-id> register run https://example.com/register --budget <budget-id> --role user_a
+dnoscanner action approve <action-id>
+```
+
+Для IMAP используются `DNOSCANNER_MAILBOX__KIND=imap`, endpoint host, username и password.
+
 ## 14. Sandboxes и generated extensions
 
 `TaskSpec` един для backends: image digest, tool, args, targets, resources, timeout, secret refs, artifacts и network profile.
@@ -935,6 +949,8 @@ dnoscanner traffic diff <baseline> <proof>
 dnoscanner evidence verify <archive>
 ```
 
+`run watch` открывает Textual dashboard с incremental event cursor, traffic, pending approvals, intents, findings, coverage gaps и budget usage. Клавиши `p`/`r`/`x` отправляют pause/resume/abort в AutonomousWorkflow, `q` завершает экран. `run watch --once` выводит один versioned snapshot для headless smoke check.
+
 ### Workspaces и библиотеки
 
 Уровни данных:
@@ -994,6 +1010,17 @@ Caido integration:
 
 1. Inline chain `Agent → Caido → DnoScanner egress/recorder → Target`.
 2. Дополнительный Caido backend plugin для IDs, findings и control actions.
+
+Реализованный адаптер направляет HTTP replay через `DNOSCANNER_CAIDO__PROXY_URL`, добавляет `X-DnoScanner-Action-ID`/`X-DnoScanner-Engagement-ID` и сохраняет `proxy_chain` в traffic events. GraphQL adapter проверяет подключение через `viewer` и экспортирует только confirmed findings с deterministic dedupe key, без raw evidence. PAT передаётся через `DNOSCANNER_CAIDO__TOKEN` и маскируется в настройках.
+
+```bash
+export DNOSCANNER_CAIDO__ENABLED=true
+export DNOSCANNER_CAIDO__ENDPOINT=http://127.0.0.1:8080
+export DNOSCANNER_CAIDO__PROXY_URL=http://127.0.0.1:8080
+export DNOSCANNER_CAIDO__TOKEN=<personal-access-token>
+dnoscanner caido doctor
+dnoscanner --workspace <workspace-id> --engagement <engagement-id> caido findings export <finding-id> --request-id <caido-request-id>
+```
 
 Caido может работать на сервере; локальный клиент подключается через SSH tunnel.
 

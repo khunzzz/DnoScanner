@@ -8,15 +8,18 @@ from dnoscanner.application.actions import ActionService
 from dnoscanner.application.analyst import EngagementAnalystService
 from dnoscanner.application.autonomous import AutonomousService
 from dnoscanner.application.browser import BrowserService
+from dnoscanner.application.caido import CaidoService
 from dnoscanner.application.context import ContextCompiler
 from dnoscanner.application.domain_packs import DomainPackService
 from dnoscanner.application.engagements import EngagementService
 from dnoscanner.application.evidence import EvidenceService
 from dnoscanner.application.findings import FindingService
 from dnoscanner.application.har import HarImportService
+from dnoscanner.application.identity import IdentityFactory
 from dnoscanner.application.knowledge import KnowledgeService
 from dnoscanner.application.observations import ObservationService
 from dnoscanner.application.planning import PlanningService
+from dnoscanner.application.registration import RegistrationService
 from dnoscanner.application.replay import ReplayService
 from dnoscanner.application.reporting import ReportingService
 from dnoscanner.application.sandbox import SandboxService
@@ -26,6 +29,7 @@ from dnoscanner.application.traffic import TrafficService
 from dnoscanner.application.unit_of_work import UnitOfWork
 from dnoscanner.application.validator import FindingValidator
 from dnoscanner.application.verification import VerificationService
+from dnoscanner.application.watch import WatchService
 from dnoscanner.application.web_surface import WebSurfaceService
 from dnoscanner.contracts.sandbox import SandboxBackend
 from dnoscanner.domain.knowledge import KnowledgeSource
@@ -42,6 +46,7 @@ from dnoscanner.infrastructure.persistence.memory import InMemoryState, InMemory
 from dnoscanner.infrastructure.postgres.repository import PostgresUnitOfWorkFactory
 from dnoscanner.infrastructure.rate_limits.memory import InMemoryRequestGate
 from dnoscanner.infrastructure.rate_limits.postgres import PostgresRequestGate
+from dnoscanner.infrastructure.registration.executor import RegistrationExecutor
 from dnoscanner.infrastructure.sandbox.docker import DockerSandboxProvider
 from dnoscanner.infrastructure.sandbox.executor import SandboxExecutor
 from dnoscanner.infrastructure.secrets.local import LocalSecretVault
@@ -58,11 +63,14 @@ from dnoscanner.ports.agents import AgentRuntime, PlannerProposal, PlanningConte
 from dnoscanner.ports.analyst import AnalystResult, AnalystRuntime
 from dnoscanner.ports.artifacts import ArtifactStore
 from dnoscanner.ports.browser import BrowserEngine
+from dnoscanner.ports.caido import CaidoGateway
 from dnoscanner.ports.clock import Clock
 from dnoscanner.ports.execution import ActionExecutor
 from dnoscanner.ports.http import HttpTransport
 from dnoscanner.ports.knowledge import KnowledgeProvider
+from dnoscanner.ports.mailbox import MailboxProvider
 from dnoscanner.ports.rate_limits import RequestGate
+from dnoscanner.ports.registration import RegistrationBrowser
 from dnoscanner.ports.sandbox import SandboxProvider
 from dnoscanner.ports.secrets import SecretVault
 from dnoscanner.ports.sessions import SessionStrategy
@@ -109,6 +117,8 @@ class CoreContainer:
     reporting: ReportingService
     domain_packs: DomainPackService
     knowledge: KnowledgeService
+    registration: RegistrationService
+    watch: WatchService
     state: InMemoryState | None = None
     har_import: HarImportService | None = None
     storage_states: StorageStateService | None = None
@@ -120,6 +130,7 @@ class CoreContainer:
     sandbox: SandboxService | None = None
     sandbox_providers: dict[SandboxBackend, SandboxProvider] | None = None
     vault: SecretVault | None = None
+    caido: CaidoService | None = None
 
     def activity_handlers(self) -> tuple[Callable[..., Awaitable[object]], ...]:
         activities = self.core_activities
@@ -193,6 +204,8 @@ def build_core(
             EvidenceService(uow_factory, artifacts, clock),
             clock,
         ),
+        registration=RegistrationService(uow_factory, clock),
+        watch=WatchService(uow_factory),
         state=state,
     )
 
@@ -207,12 +220,16 @@ def build_web_core(
     *,
     browser_engine: BrowserEngine | None = None,
     sandbox_providers: dict[SandboxBackend, SandboxProvider] | None = None,
+    mailbox: MailboxProvider | None = None,
+    registration_browser: RegistrationBrowser | None = None,
+    email_domain: str = "test.local",
     shadow_mode: bool = False,
     agents: AgentRuntime | None = None,
     analyst: AnalystRuntime | None = None,
     verifier: VerifierRuntime | None = None,
     strategies: tuple[SessionStrategy, ...] = (StaticSessionStrategy(),),
     state: InMemoryState | None = None,
+    caido_gateway: CaidoGateway | None = None,
 ) -> CoreContainer:
     evidence = EvidenceService(uow_factory, artifacts, clock)
     observations = ObservationService(uow_factory, clock)
@@ -229,6 +246,7 @@ def build_web_core(
         observations,
         traffic,
         clock,
+        proxy_chain=("caido",) if caido_gateway is not None else (),
     )
     routes: dict[str, ActionExecutor] = {"http.": http_executor}
     if browser_engine is not None:
@@ -248,6 +266,20 @@ def build_web_core(
             observations,
             uow_factory,
             clock,
+        )
+    if mailbox is not None and registration_browser is not None:
+        identities = IdentityFactory(uow_factory, vault, mailbox, clock)
+        routes["registration."] = RegistrationExecutor(
+            uow_factory,
+            identities,
+            registration_browser,
+            vault,
+            mailbox,
+            StorageStateService(uow_factory, vault, clock),
+            evidence,
+            observations,
+            clock,
+            email_domain=email_domain,
         )
     executor: ActionExecutor = RoutedActionExecutor(routes) if len(routes) > 1 else http_executor
     core = build_core(
@@ -291,6 +323,7 @@ def build_web_core(
         sandbox=SandboxService(uow_factory, clock),
         sandbox_providers=sandbox_providers,
         vault=vault,
+        caido=CaidoService(uow_factory, caido_gateway) if caido_gateway is not None else None,
     )
 
 
@@ -320,6 +353,9 @@ def in_memory_web(
     transport: HttpTransport,
     browser_engine: BrowserEngine | None = None,
     sandbox_providers: dict[SandboxBackend, SandboxProvider] | None = None,
+    mailbox: MailboxProvider | None = None,
+    registration_browser: RegistrationBrowser | None = None,
+    email_domain: str = "test.local",
     shadow_mode: bool = False,
     agents: AgentRuntime | None = None,
     verifier: VerifierRuntime | None = None,
@@ -334,6 +370,9 @@ def in_memory_web(
         transport,
         browser_engine=browser_engine,
         sandbox_providers=sandbox_providers,
+        mailbox=mailbox,
+        registration_browser=registration_browser,
+        email_domain=email_domain,
         shadow_mode=shadow_mode,
         agents=agents,
         verifier=verifier,
@@ -369,10 +408,14 @@ def postgres_web(
     browser_engine: BrowserEngine | None = None,
     sandbox_proxy_image: str | None = None,
     firecracker: FirecrackerConfig | None = None,
+    mailbox: MailboxProvider | None = None,
+    registration_browser: RegistrationBrowser | None = None,
+    email_domain: str = "test.local",
     agents: AgentRuntime | None = None,
     analyst: AnalystRuntime | None = None,
     verifier: VerifierRuntime | None = None,
     shadow_mode: bool = False,
+    caido_gateway: CaidoGateway | None = None,
 ) -> CoreContainer:
     artifact_store = LocalArtifactStore(artifact_root)
     vault = LocalSecretVault(vault_root)
@@ -405,9 +448,13 @@ def postgres_web(
         PostgresRequestGate(dsn),
         transport if transport is not None else HttpxTransport(),
         browser_engine=browser_engine if browser_engine is not None else PlaywrightBrowserEngine(),
+        mailbox=mailbox,
+        registration_browser=registration_browser,
+        email_domain=email_domain,
         sandbox_providers=providers,
         agents=agents,
         analyst=analyst,
         verifier=verifier,
         shadow_mode=shadow_mode,
+        caido_gateway=caido_gateway,
     )

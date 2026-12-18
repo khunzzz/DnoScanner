@@ -50,6 +50,12 @@ class IntentWorkflowResult(BaseModel):
     reason: str | None = None
 
 
+class AutonomousControl(StrEnum):
+    PAUSE = "pause"
+    RESUME = "resume"
+    ABORT = "abort"
+
+
 class CommandState(StrEnum):
     ACCEPTED = "accepted"
     APPLIED = "applied"

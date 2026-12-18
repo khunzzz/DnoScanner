@@ -132,6 +132,7 @@ class TrafficExchange(TrafficModel):
     redirect_origin: Origin | None = None
     redirect_in_scope: bool | None = None
     recorded_at: datetime
+    proxy_chain: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def validate_exchange(self) -> TrafficExchange:

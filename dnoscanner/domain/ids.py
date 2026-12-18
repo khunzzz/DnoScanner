@@ -34,6 +34,7 @@ DomainPackId = NewType("DomainPackId", UUID)
 InvariantId = NewType("InvariantId", UUID)
 KnowledgeSourceId = NewType("KnowledgeSourceId", UUID)
 DocumentId = NewType("DocumentId", UUID)
+IdentityId = NewType("IdentityId", UUID)
 
 
 def new_id() -> UUID:

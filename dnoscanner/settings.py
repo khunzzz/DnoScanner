@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .config import ProviderConfig
+from .contracts.mailbox import MailboxKind
 
 
 class DatabaseSettings(BaseModel):
@@ -23,6 +24,28 @@ class TemporalSettings(BaseModel):
     task_queue: str = "dnoscanner-core"
 
 
+class CaidoSettings(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: bool = False
+    endpoint: str = "http://127.0.0.1:8080"
+    proxy_url: str = "http://127.0.0.1:8080"
+    token: SecretStr | None = None
+    timeout_seconds: float = Field(5.0, gt=0, le=60)
+    verify_tls: bool = True
+
+
+class MailboxSettings(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: bool = False
+    kind: MailboxKind = MailboxKind.MAILPIT
+    endpoint: str = "http://127.0.0.1:8025"
+    username: str = ""
+    password: SecretStr | None = None
+    email_domain: str = "test.local"
+
+
 class CoreSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="DNOSCANNER_",
@@ -34,6 +57,8 @@ class CoreSettings(BaseSettings):
     database: DatabaseSettings = DatabaseSettings()
     temporal: TemporalSettings = TemporalSettings()
     agents: ProviderConfig = ProviderConfig()
+    caido: CaidoSettings = CaidoSettings()
+    mailbox: MailboxSettings = MailboxSettings()
     artifact_root: Path = Path("runs/artifacts")
     vault_root: Path = Path("runs/vault")
     har_max_bytes: int = Field(20_000_000, ge=1, le=100_000_000)

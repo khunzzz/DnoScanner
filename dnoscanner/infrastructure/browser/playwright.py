@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import ipaddress
 import tempfile
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
@@ -11,8 +12,10 @@ from playwright.async_api import Route, StorageState, async_playwright
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from dnoscanner.contracts.browser import BrowserCapture, BrowserCaptureRequest, BrowserLogEntry
+from dnoscanner.contracts.mailbox import MailChallenge
+from dnoscanner.contracts.registration import RegistrationBrowserResult, RegistrationRequest
 from dnoscanner.domain.common import utc_now
-from dnoscanner.domain.engagement import Origin
+from dnoscanner.domain.engagement import Origin, Scope
 from dnoscanner.infrastructure.execution.scoped import ScopeResolver
 
 
@@ -32,13 +35,13 @@ class PlaywrightBrowserEngine:
         self._headless = headless
         self._resolver = resolver or ScopeResolver()
 
-    async def capture(self, request: BrowserCaptureRequest) -> BrowserCapture:
-        origin = _origin(request.url)
+    async def _network(self, scope: Scope, url: str) -> tuple[list[str], set[str]]:
+        origin = _origin(url)
         rules: list[str] = []
         pinned_hosts: set[str] = set()
-        for scoped_origin in request.scope.origins:
+        for scoped_origin in scope.origins:
             try:
-                endpoint = await self._resolver.resolve(request.scope, scoped_origin, utc_now())
+                endpoint = await self._resolver.resolve(scope, scoped_origin, utc_now())
             except Exception:
                 if scoped_origin == origin:
                     raise
@@ -48,13 +51,40 @@ class PlaywrightBrowserEngine:
                 ipaddress.ip_address(scoped_origin.host)
             except ValueError:
                 rules.append(f"MAP {scoped_origin.host} {endpoint.ip}")
+        return rules, pinned_hosts
+
+    @staticmethod
+    def _guard(
+        scope: Scope, max_requests: int, pinned_hosts: set[str]
+    ) -> tuple[Callable[[Route], Awaitable[None]], Callable[[], int]]:
+        request_count = 0
+
+        async def guard(route: Route) -> None:
+            nonlocal request_count
+            try:
+                request_origin = _origin(route.request.url)
+            except ValueError:
+                await route.abort()
+                return
+            if (
+                request_origin.host not in pinned_hosts
+                or not scope.allows_origin(request_origin, utc_now())
+                or request_count >= max_requests
+            ):
+                await route.abort()
+                return
+            request_count += 1
+            await route.continue_()
+
+        return guard, lambda: request_count
+
+    async def capture(self, request: BrowserCaptureRequest) -> BrowserCapture:
+        rules, pinned_hosts = await self._network(request.scope, request.url)
         args = ["--disable-dev-shm-usage"]
         if rules:
             args.append(f"--host-resolver-rules={','.join(rules)}")
         console: list[BrowserLogEntry] = []
         page_errors: list[str] = []
-        request_count = 0
-
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=self._headless, args=args)
             try:
@@ -64,23 +94,7 @@ class PlaywrightBrowserEngine:
                 if request.trace:
                     await context.tracing.start(screenshots=True, snapshots=True, sources=True)
 
-                async def guard(route: Route) -> None:
-                    nonlocal request_count
-                    try:
-                        request_origin = _origin(route.request.url)
-                    except ValueError:
-                        await route.abort()
-                        return
-                    if (
-                        request_origin.host not in pinned_hosts
-                        or not request.scope.allows_origin(request_origin, utc_now())
-                        or request_count >= request.max_requests
-                    ):
-                        await route.abort()
-                        return
-                    request_count += 1
-                    await route.continue_()
-
+                guard, request_count = self._guard(request.scope, request.max_requests, pinned_hosts)
                 await context.route("**/*", guard)
                 page = await context.new_page()
                 page.on(
@@ -124,8 +138,82 @@ class PlaywrightBrowserEngine:
                     final_url=final_url,
                     title=title,
                     status_code=status_code,
-                    request_count=request_count,
+                    request_count=request_count(),
                     target_build=target_build,
+                )
+            finally:
+                await browser.close()
+
+    async def register(
+        self,
+        request: RegistrationRequest,
+        challenge: Callable[[], Awaitable[MailChallenge]],
+    ) -> RegistrationBrowserResult:
+        rules, pinned_hosts = await self._network(request.scope, request.url)
+        args = ["--disable-dev-shm-usage"]
+        if rules:
+            args.append(f"--host-resolver-rules={','.join(rules)}")
+        console: list[BrowserLogEntry] = []
+        page_errors: list[str] = []
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=self._headless, args=args)
+            try:
+                context = await browser.new_context()
+                guard, request_count = self._guard(request.scope, request.max_requests, pinned_hosts)
+                await context.route("**/*", guard)
+                page = await context.new_page()
+                page.on(
+                    "console",
+                    lambda message: console.append(
+                        BrowserLogEntry(
+                            type=message.type,
+                            text=message.text,
+                            location_url=message.location.get("url", ""),
+                        )
+                    ),
+                )
+                page.on("pageerror", lambda error: page_errors.append(str(error)))
+                response = await page.goto(
+                    request.url,
+                    wait_until="domcontentloaded",
+                    timeout=request.timeout_seconds * 1000,
+                )
+                await page.fill(request.selectors.email, request.email)
+                await page.fill(request.selectors.password, request.password)
+                await page.click(request.selectors.submit)
+                if await page.locator(request.selectors.captcha).count():
+                    raise RuntimeError("Registration requires operator takeover for CAPTCHA/anti-bot challenge")
+                if await page.locator(request.selectors.otp).count():
+                    challenge_result = await challenge()
+                    if challenge_result.otp:
+                        await page.fill(request.selectors.otp, challenge_result.otp)
+                        await page.click(request.selectors.submit)
+                    elif challenge_result.links:
+                        await page.goto(challenge_result.links[0], wait_until="domcontentloaded")
+                    else:
+                        raise RuntimeError("Mailbox challenge contains neither OTP nor confirmation link")
+                if request.selectors.success:
+                    await page.locator(request.selectors.success).wait_for(
+                        state="visible",
+                        timeout=request.timeout_seconds * 1000,
+                    )
+                with contextlib.suppress(PlaywrightTimeoutError):
+                    await page.wait_for_load_state("networkidle", timeout=2000)
+                capture = BrowserCapture(
+                    screenshot=await page.screenshot(full_page=True, type="png"),
+                    dom=(await page.content()).encode("utf-8"),
+                    console=tuple(console),
+                    page_errors=tuple(page_errors),
+                    final_url=page.url,
+                    title=await page.title(),
+                    status_code=response.status if response is not None else None,
+                    request_count=request_count(),
+                    target_build="unknown",
+                )
+                return RegistrationBrowserResult(
+                    capture=capture,
+                    storage_state=await context.storage_state(),
+                    success=response is not None and response.status < 400,
                 )
             finally:
                 await browser.close()

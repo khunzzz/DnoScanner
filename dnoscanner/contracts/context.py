@@ -37,6 +37,8 @@ class ObservationView(ContextModel):
     summary: str
     observed_at: datetime
     evidence_ids: tuple[EvidenceId, ...]
+    occurrences: int = Field(1, ge=1)
+    source_observation_ids: tuple[ObservationId, ...] = ()
 
 
 class ArtifactSlice(ContextModel):
@@ -51,6 +53,22 @@ class ArtifactSlice(ContextModel):
 class ContextSection(ContextModel):
     name: str
     content_json: str
+
+
+class ContextOptimization(ContextModel):
+    baseline_tokens: int = Field(ge=0)
+    optimized_tokens: int = Field(ge=0)
+    token_savings: int
+    baseline_bytes: int = Field(ge=0)
+    optimized_bytes: int = Field(ge=0)
+    observations_before: int = Field(ge=0)
+    observations_after: int = Field(ge=0)
+    artifact_slices_before: int = Field(ge=0)
+    artifact_slices_after: int = Field(ge=0)
+    observation_reference_recall: float = Field(ge=0, le=1)
+    evidence_reference_recall: float = Field(ge=0, le=1)
+    artifact_content_recall: float = Field(ge=0, le=1)
+    duration_us: int = Field(ge=0)
 
 
 class LLMCallTelemetry(ContextModel):

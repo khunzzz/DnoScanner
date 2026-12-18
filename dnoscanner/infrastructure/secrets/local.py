@@ -49,7 +49,14 @@ class LocalSecretVault:
         return SecretStructure(type="opaque", claims={"engagement_id": str(reference.engagement_id)})
 
     async def material(self, reference: SecretRef, *, capability: str) -> bytes:
-        if capability not in {"http.replay", "session.refresh", "browser.use", "sandbox.shell", "knowledge.read"}:
+        if capability not in {
+            "http.replay",
+            "session.refresh",
+            "browser.use",
+            "sandbox.shell",
+            "knowledge.read",
+            "registration",
+        }:
             raise SecretVaultError(f"Secret capability is not allowed: {capability}")
         return await asyncio.to_thread(self._material_sync, reference)
 

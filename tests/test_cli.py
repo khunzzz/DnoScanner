@@ -44,6 +44,13 @@ def test_plan_round_help() -> None:
     assert "--shadow" in result.output
 
 
+def test_run_watch_help() -> None:
+    result = CliRunner().invoke(cli, ["run", "watch", "--help"])
+
+    assert result.exit_code == 0
+    assert "--once" in result.output
+
+
 def test_sandbox_help() -> None:
     result = CliRunner().invoke(cli, ["sandbox", "run", "--help"])
 
@@ -58,6 +65,13 @@ def test_browser_capture_help() -> None:
     assert "--trace" in result.output
 
 
+def test_caido_help() -> None:
+    result = CliRunner().invoke(cli, ["caido", "findings", "export", "--help"])
+
+    assert result.exit_code == 0
+    assert "--request-id" in result.output
+
+
 def test_web_analysis_help() -> None:
     result = CliRunner().invoke(cli, ["web", "analyze-js", "--help"])
 
@@ -70,6 +84,13 @@ def test_doctor() -> None:
 
     assert result.exit_code == 0
     assert result.output.strip() == "DnoScanner runtime is ready"
+
+
+def test_register_help() -> None:
+    result = CliRunner().invoke(cli, ["register", "run", "--help"])
+
+    assert result.exit_code == 0
+    assert "--role" in result.output
 
 
 def test_knowledge_and_domain_pack_help() -> None:

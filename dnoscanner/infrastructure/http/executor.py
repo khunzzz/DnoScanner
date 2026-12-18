@@ -58,6 +58,7 @@ class HttpReplayExecutor:
         *,
         resolver: ScopeResolver | None = None,
         profiles: tuple[NoiseProfile, ...] = (),
+        proxy_chain: tuple[str, ...] = (),
     ) -> None:
         self._uow_factory = uow_factory
         self._vault = vault
@@ -70,6 +71,7 @@ class HttpReplayExecutor:
         self._traffic = traffic
         self._clock = clock
         self._resolver = resolver or ScopeResolver()
+        self._proxy_chain = proxy_chain
         defaults = tuple(NoiseProfile.preset(name) for name in ("passive", "low", "normal", "aggressive"))
         self._profiles = {profile.name: profile for profile in (*defaults, *profiles)}
 
@@ -116,6 +118,8 @@ class HttpReplayExecutor:
                 if session is not None:
                     request = await self._sessions.before_request(session, request)
                 request = self._finalize_request(request)
+                if self._proxy_chain:
+                    request = self._with_correlation(request, action)
                 endpoint = await self._resolver.resolve(context.scope, template.origin, self._clock.now())
                 resolved = endpoint
                 async with self._gate.acquire(
@@ -434,6 +438,7 @@ class HttpReplayExecutor:
             redirect_origin=redirect_origin,
             redirect_in_scope=redirect_in_scope,
             recorded_at=self._clock.now(),
+            proxy_chain=self._proxy_chain,
         )
         await self._traffic.record(
             context.workspace_id,
@@ -531,6 +536,18 @@ class HttpReplayExecutor:
             current[parts[-1]] = secret
         else:
             raise ReplayExecutionError("JSON replacement parent is invalid")
+
+    @staticmethod
+    def _with_correlation(request: HttpRequestData, action: Action) -> HttpRequestData:
+        reserved = {"x-dnoscanner-action-id", "x-dnoscanner-engagement-id"}
+        headers = [(name, value) for name, value in request.headers if name.lower() not in reserved]
+        headers.extend(
+            (
+                ("X-DnoScanner-Action-ID", str(action.id)),
+                ("X-DnoScanner-Engagement-ID", str(action.engagement_id)),
+            )
+        )
+        return request.model_copy(update={"headers": tuple(headers)})
 
     @staticmethod
     def _finalize_request(request: HttpRequestData) -> HttpRequestData:

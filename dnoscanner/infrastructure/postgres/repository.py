@@ -23,6 +23,7 @@ from dnoscanner.domain.execution import Action, Intent, Observation
 from dnoscanner.domain.finding import Finding
 from dnoscanner.domain.graphs import DomainGraph, GraphKind
 from dnoscanner.domain.hypothesis import Hypothesis
+from dnoscanner.domain.identity import TestIdentity
 from dnoscanner.domain.knowledge import KnowledgeDocument, KnowledgeSource
 from dnoscanner.domain.ledger import ExecutionRecord
 from dnoscanner.domain.planning import PlanningState
@@ -395,6 +396,7 @@ class PostgresUnitOfWork:
     domain_packs: AggregateRepository[DomainPack]
     knowledge_sources: AggregateRepository[KnowledgeSource]
     knowledge_documents: AggregateRepository[KnowledgeDocument]
+    identities: AggregateRepository[TestIdentity]
     executions: ExecutionRepository
     planning: AggregateRepository[PlanningState]
     actions: RecordRepository[Action]
@@ -436,6 +438,7 @@ class PostgresUnitOfWork:
         self.knowledge_documents = PostgresRepository[KnowledgeDocument](
             connection, "knowledge_document", KnowledgeDocument, True
         )
+        self.identities = PostgresRepository[TestIdentity](connection, "identity", TestIdentity, True)
         self.executions = PostgresExecutionRepository(connection)
         self.planning = PostgresRepository[PlanningState](connection, "planning", PlanningState, True)
         self.actions = PostgresRepository[Action](connection, "action", Action, False)

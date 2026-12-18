@@ -206,6 +206,10 @@ class IntentWorkflow:
         if input.action.spec.kind == "sandbox.exec" and isinstance(task_json, str):
             task = TaskSpec.model_validate_json(task_json)
             return timedelta(seconds=task.timeout_seconds + 10)
+        if input.action.spec.kind == "registration.run":
+            timeout = input.action.spec.parameters.get("timeout_seconds")
+            if isinstance(timeout, int | float):
+                return timedelta(seconds=float(timeout) + 10)
         return timedelta(seconds=60)
 
     async def _activity(

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import asdict
 
 from pydantic import BaseModel, ConfigDict
 
+from dnoscanner.application.compaction import ContextCompactor
 from dnoscanner.application.unit_of_work import UnitOfWork
 from dnoscanner.contracts.context import (
     ArtifactSlice,
     AssetReference,
+    ContextOptimization,
     ContextSection,
     EvidenceReference,
     ObservationView,
@@ -35,6 +38,7 @@ class CompiledContext(BaseModel):
     context: PlanningContext
     evidence_hash: Fingerprint
     state_hash: Fingerprint
+    optimization: ContextOptimization
 
 
 class ContextCompiler:
@@ -48,6 +52,7 @@ class ContextCompiler:
         self._artifacts = artifacts
         self._max_slices = max_slices
         self._slice_bytes = slice_bytes
+        self._compactor = ContextCompactor()
 
     async def compile(
         self,
@@ -130,6 +135,24 @@ class ContextCompiler:
             if node.kind == "asset" and node.asset_id is not None and "origin" in dict(node.attributes)
         )
         constraints = tuple(f"{goal.statement}: {goal.success_criteria}" for goal in engagement.goals)
+        baseline_sections = self._sections(
+            engagement,
+            coverage,
+            hypotheses,
+            intents,
+            negative_history,
+            pivot_reasons,
+            constraints,
+            assets,
+            research_queue,
+            references,
+            observations,
+            slices,
+        )
+        started = time.perf_counter_ns()
+        compacted_observations = self._compactor.compact_observations(observations)
+        compacted_slices = self._compactor.compact_slices(slices)
+        duration_ns = time.perf_counter_ns() - started
         context = self._build_context(
             engagement,
             state_hash,
@@ -142,11 +165,23 @@ class ContextCompiler:
             assets,
             research_queue,
             references,
-            observations,
-            slices,
+            compacted_observations,
+            compacted_slices,
             token_budget,
         )
-        return CompiledContext(context=context, evidence_hash=evidence_hash, state_hash=state_hash)
+        optimization = self._compactor.measure(
+            context,
+            baseline_sections=baseline_sections,
+            baseline_observations=observations,
+            baseline_slices=slices,
+            duration_ns=duration_ns,
+        )
+        return CompiledContext(
+            context=context,
+            evidence_hash=evidence_hash,
+            state_hash=state_hash,
+            optimization=optimization,
+        )
 
     async def _slices(
         self,
@@ -265,7 +300,7 @@ class ContextCompiler:
             ("negative_history", [asdict(item) for item in negative_history]),
             ("pivot_reasons", pivot_reasons),
             ("evidence", [item.model_dump(mode="json") for item in references]),
-            ("observations", [item.model_dump(mode="json") for item in observations]),
+            ("observations", [item.model_dump(mode="json", exclude_defaults=True) for item in observations]),
             ("artifact_slices", [item.model_dump(mode="json") for item in slices]),
         )
         return tuple(ContextSection(name=name, content_json=canonical_json(value)) for name, value in values)

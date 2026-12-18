@@ -23,6 +23,7 @@ dependencies = [
     "pydantic-ai-slim[openai]>=1,<2",
     "cvss>=3.4,<4",
     "pyyaml>=6,<7",
+    "textual>=1,<9",
 ]
 
 [project.optional-dependencies]

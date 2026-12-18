@@ -9,10 +9,23 @@ from typing import Any
 from opentelemetry import metrics
 from opentelemetry.metrics import Counter, Histogram, Meter, UpDownCounter
 
-from dnoscanner.contracts.context import LLMCallTelemetry
+from dnoscanner.contracts.context import ContextOptimization, LLMCallTelemetry
 
 SENSITIVE_NAMES = ("authorization", "cookie", "credential", "dsn", "password", "secret", "token")
 SENSITIVE_PATTERN = re.compile(r"(?i)\b(authorization|cookie|credential|dsn|password|secret|token)=([^\s,;]+)")
+NUMERIC_TELEMETRY_FIELDS = {
+    "baseline_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "context_token_savings",
+    "context_tokens",
+    "input_tokens",
+    "optimized_tokens",
+    "output_tokens",
+    "token_estimate",
+    "token_savings",
+    "tokens",
+}
 
 
 def redact_text(value: str) -> str:
@@ -22,7 +35,13 @@ def redact_text(value: str) -> str:
 def redact_value(value: Any) -> Any:
     if isinstance(value, dict):
         return {
-            key: "[redacted]" if any(name in key.lower() for name in SENSITIVE_NAMES) else redact_value(item)
+            key: (
+                redact_value(item)
+                if key in NUMERIC_TELEMETRY_FIELDS and isinstance(item, int | float) and not isinstance(item, bool)
+                else "[redacted]"
+                if any(name in key.lower() for name in SENSITIVE_NAMES)
+                else redact_value(item)
+            )
             for key, item in value.items()
         }
     if isinstance(value, list | tuple):
@@ -72,6 +91,18 @@ class CoreMetrics:
             "dnoscanner.context.artifact_slices",
             description="Bounded artifact slices included in contexts",
         )
+        self._context_token_savings: UpDownCounter = meter.create_up_down_counter(
+            "dnoscanner.context.token_savings",
+            description="Estimated tokens removed by deterministic context compaction",
+        )
+        self._context_compaction_duration: Histogram = meter.create_histogram(
+            "dnoscanner.context.compaction_duration_us",
+            description="Deterministic context compaction duration in microseconds",
+        )
+        self._context_recall: Histogram = meter.create_histogram(
+            "dnoscanner.context.compaction_recall",
+            description="Reference and artifact-content recall after context compaction",
+        )
         self._llm_calls: Counter = meter.create_counter(
             "dnoscanner.llm.calls",
             description="PydanticAI and other agent calls",
@@ -102,6 +133,16 @@ class CoreMetrics:
     def context_compiled(self, token_estimate: int, slices: int) -> None:
         self._context_tokens.add(token_estimate)
         self._context_slices.add(slices)
+
+    def context_optimized(self, result: ContextOptimization) -> None:
+        self._context_token_savings.add(result.token_savings)
+        self._context_compaction_duration.record(result.duration_us)
+        for kind, value in (
+            ("observation_reference", result.observation_reference_recall),
+            ("evidence_reference", result.evidence_reference_recall),
+            ("artifact_content", result.artifact_content_recall),
+        ):
+            self._context_recall.record(value, {"kind": kind})
 
     def llm_call(self, telemetry: LLMCallTelemetry) -> None:
         attributes: dict[str, Any] = {"outcome": telemetry.validated_outcome, "shadow": telemetry.shadow}

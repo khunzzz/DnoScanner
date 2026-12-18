@@ -13,6 +13,7 @@ from dnoscanner.domain.evidence import ArtifactRef, Evidence
 from dnoscanner.domain.execution import Action, Intent, Observation
 from dnoscanner.domain.finding import Finding
 from dnoscanner.domain.hypothesis import Hypothesis
+from dnoscanner.domain.identity import TestIdentity
 from dnoscanner.domain.knowledge import KnowledgeDocument, KnowledgeSource
 from dnoscanner.domain.planning import PlanningState
 from dnoscanner.domain.policy import ApprovalRequest
@@ -45,6 +46,7 @@ class UnitOfWork(Protocol):
     domain_packs: AggregateRepository[DomainPack]
     knowledge_sources: AggregateRepository[KnowledgeSource]
     knowledge_documents: AggregateRepository[KnowledgeDocument]
+    identities: AggregateRepository[TestIdentity]
     executions: ExecutionRepository
     planning: AggregateRepository[PlanningState]
     actions: RecordRepository[Action]

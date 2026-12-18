@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from dnoscanner.application.context import CompiledContext, ContextCompiler
 from dnoscanner.application.errors import AggregateNotFound
 from dnoscanner.application.unit_of_work import UnitOfWork
-from dnoscanner.contracts.context import LLMCallTelemetry
+from dnoscanner.contracts.context import ContextOptimization, LLMCallTelemetry
 from dnoscanner.contracts.events import EventEnvelope
 from dnoscanner.domain.budget import BudgetAccount, Usage
 from dnoscanner.domain.common import Fingerprint
@@ -62,6 +62,7 @@ class PlanningResult(BaseModel):
     telemetry: LLMCallTelemetry | None = None
     proposal_hypotheses: int = Field(0, ge=0)
     proposal_intents: int = Field(0, ge=0)
+    optimization: ContextOptimization | None = None
 
 
 class PlanningService:
@@ -304,11 +305,15 @@ class PlanningService:
                         "context_hash": compiled.context.context_hash.value if compiled.context.context_hash else None,
                         "input_tokens": proposal.telemetry.input_tokens if proposal.telemetry else 0,
                         "output_tokens": proposal.telemetry.output_tokens if proposal.telemetry else 0,
+                        "context_tokens": compiled.context.token_estimate,
+                        "context_token_savings": compiled.optimization.token_savings,
+                        "compaction_duration_us": compiled.optimization.duration_us,
                     },
                 ),
             )
             await uow.commit()
         self._metrics.context_compiled(compiled.context.token_estimate, len(compiled.context.artifact_slices))
+        self._metrics.context_optimized(compiled.optimization)
         self._metrics.planning_round(len(accepted))
         if proposal.telemetry is not None:
             self._metrics.llm_call(proposal.telemetry)
@@ -322,6 +327,7 @@ class PlanningService:
             telemetry=proposal.telemetry,
             proposal_hypotheses=len(proposal.hypotheses),
             proposal_intents=len(proposal.intents),
+            optimization=compiled.optimization,
         )
 
     async def _shadow_result(
@@ -398,11 +404,15 @@ class PlanningService:
                     "input_tokens": telemetry.input_tokens,
                     "output_tokens": telemetry.output_tokens,
                     "cost_minor": telemetry.cost_minor,
+                    "context_tokens": compiled.context.token_estimate,
+                    "context_token_savings": compiled.optimization.token_savings,
+                    "compaction_duration_us": compiled.optimization.duration_us,
                 },
             ),
         )
         await uow.commit()
         self._metrics.context_compiled(compiled.context.token_estimate, len(compiled.context.artifact_slices))
+        self._metrics.context_optimized(compiled.optimization)
         self._metrics.llm_call(telemetry)
         return PlanningResult(
             decision=decision,
@@ -415,6 +425,7 @@ class PlanningService:
             telemetry=telemetry,
             proposal_hypotheses=len(proposal.hypotheses),
             proposal_intents=len(proposal.intents),
+            optimization=compiled.optimization,
         )
 
     async def _accept_intents(
