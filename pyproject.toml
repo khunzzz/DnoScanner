@@ -11,19 +11,30 @@ dependencies = [
     "click>=8.2,<9",
     "pydantic>=2.12,<3",
     "pydantic-settings>=2.11,<3",
-    "psycopg[binary]>=3.2,<4",
+    "psycopg[binary,pool]>=3.2,<4",
     "temporalio>=1.20,<2",
-    "opentelemetry-api>=1.30,<2",
+    "opentelemetry-api>=1.30,<1.46",
     "httpx>=0.27,<1",
     "httpcore>=1,<2",
     "tree-sitter>=0.24,<1",
     "tree-sitter-javascript>=0.23,<1",
     "playwright>=1.49,<2",
-    "cryptography>=43,<47",
+    "cryptography>=50,<51",
     "pydantic-ai-slim[openai]>=1,<2",
     "cvss>=3.4,<4",
     "pyyaml>=6,<7",
     "textual>=1,<9",
+    "anyio>=4,<5",
+    "opentelemetry-sdk>=1.30,<1.46",
+    "opentelemetry-exporter-otlp-proto-http>=1.30,<1.46",
+    "pyjwt[crypto]>=2.10,<3",
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.34,<1",
+    "h2>=4,<5",
+    "websockets>=14,<16",
+    "jsonschema>=4,<5",
+    "dnspython>=2.7,<3",
+    "aiosmtpd>=1.4,<2",
 ]
 
 [project.optional-dependencies]
@@ -34,6 +45,11 @@ dev = [
     "hypothesis>=6.130,<7",
     "ruff>=0.9,<1",
     "types-pyyaml>=6,<7",
+    "coverage>=7.18.0",
+    "pytest-cov>=7.1.0",
+    "pyinstrument>=5.1.4",
+    "pytest-benchmark>=5.3.1",
+    "types-jsonschema>=4,<5",
 ]
 
 [project.scripts]
@@ -51,7 +67,17 @@ dnoscanner = [
 [tool.pytest.ini_options]
 addopts = "--strict-config --strict-markers"
 asyncio_default_fixture_loop_scope = "function"
-markers = ["integration: tests against real infrastructure"]
+markers = [
+    "integration: tests against real infrastructure",
+    "postgres: tests requiring PostgreSQL",
+    "temporal: tests requiring a Temporal test server",
+    "docker: tests requiring Docker",
+    "gvisor: tests requiring the gVisor runsc runtime",
+    "firecracker: tests requiring a prepared Firecracker/KVM host",
+    "browser: tests requiring Playwright Chromium",
+    "caido: tests requiring the official Caido CLI",
+    "benchmark: measured performance regression tests",
+]
 testpaths = ["tests"]
 
 [tool.ruff]
@@ -60,10 +86,22 @@ line-length = 120
 extend-exclude = ["artex"]
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I", "UP", "B", "SIM", "RUF"]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "SIM", "RUF", "S", "ASYNC", "PERF", "DTZ", "PTH"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S105", "S106"]
 
 [tool.mypy]
 python_version = "3.12"
 strict = true
 packages = ["dnoscanner"]
 plugins = ["pydantic.mypy"]
+
+[tool.coverage.run]
+branch = true
+source = ["dnoscanner"]
+
+[tool.coverage.report]
+fail_under = 69
+show_missing = true
+skip_covered = true

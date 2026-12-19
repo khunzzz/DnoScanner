@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from datetime import datetime
 from uuid import uuid4
 
 import psycopg
 import pytest
-import pytest_asyncio
 
 from dnoscanner.contracts.events import EventEnvelope
 from dnoscanner.contracts.traffic import HarImportReceipt, ReplayMode, RequestTemplate, TrafficExchange
@@ -29,28 +27,18 @@ from dnoscanner.infrastructure.postgres.migrator import PostgresMigrator
 from dnoscanner.infrastructure.postgres.repository import PostgresUnitOfWork
 from dnoscanner.infrastructure.rate_limits.postgres import PostgresRequestGate
 
-pytestmark = pytest.mark.integration
-DSN = os.getenv(
-    "DNOSCANNER_TEST_DATABASE_DSN",
-    "postgresql://dnoscanner:dnoscanner@127.0.0.1:55433/dnoscanner",
-)
+pytestmark = [pytest.mark.integration, pytest.mark.postgres]
 
 
-@pytest.fixture(scope="module", autouse=True)
-def migrated_schema() -> None:
-    asyncio.run(PostgresMigrator(DSN).apply())
-
-
-@pytest_asyncio.fixture(autouse=True)
-async def clean_schema() -> None:
-    async with await psycopg.AsyncConnection.connect(DSN) as connection:
-        await connection.execute(
-            "TRUNCATE request_gates, request_gate_totals, outbox, inbox, domain_events, domain_aggregates, domain_graphs RESTART IDENTITY CASCADE"
-        )
+@pytest.fixture(autouse=True)
+def migrated_schema(test_database_dsn: str) -> None:
+    asyncio.run(PostgresMigrator(test_database_dsn).apply())
 
 
 @pytest.mark.asyncio
-async def test_web_repositories_cursor_and_workspace_isolation(now: datetime, scope: Scope) -> None:
+async def test_web_repositories_cursor_and_workspace_isolation(
+    now: datetime, scope: Scope, test_database_dsn: str
+) -> None:
     workspace = Workspace.create("client")
     other_workspace = WorkspaceId(new_id())
     engagement = Engagement.create(workspace.id, "shop", scope=scope, created_at=now)
@@ -109,7 +97,7 @@ async def test_web_repositories_cursor_and_workspace_isolation(now: datetime, sc
         correlation_id=uuid4(),
         payload={"role": "user_a"},
     )
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         await uow.workspaces.add(workspace.id, workspace)
         await uow.engagements.add(workspace.id, engagement)
         await uow.sessions.add(workspace.id, session)
@@ -119,7 +107,7 @@ async def test_web_repositories_cursor_and_workspace_isolation(now: datetime, sc
         await uow.events.append(workspace.id, event)
         await uow.commit()
 
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         assert await uow.sessions.get_by_role_origin(workspace.id, engagement.id, "user_a", origin) == session
         assert await uow.imports.get_by_source(workspace.id, engagement.id, receipt.source_hash) == receipt
         assert await uow.traffic.get(other_workspace, exchange.id) is None
@@ -131,8 +119,8 @@ async def test_web_repositories_cursor_and_workspace_isolation(now: datetime, sc
 
 
 @pytest.mark.asyncio
-async def test_postgres_request_gate_is_atomic() -> None:
-    gate = PostgresRequestGate(DSN)
+async def test_postgres_request_gate_is_atomic(test_database_dsn: str) -> None:
+    gate = PostgresRequestGate(test_database_dsn)
     engagement_id = new_id()
     workspace_id = WorkspaceId(new_id())
     origin = Origin.parse("https://example.com")
@@ -150,7 +138,7 @@ async def test_postgres_request_gate_is_atomic() -> None:
 
     await asyncio.gather(*(run() for _ in range(4)))
     assert maximum == 1
-    async with await psycopg.AsyncConnection.connect(DSN) as connection:
+    async with await psycopg.AsyncConnection.connect(test_database_dsn) as connection:
         cursor = await connection.execute(
             "SELECT request_count FROM request_gate_totals WHERE engagement_id = %s", (engagement_id,)
         )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 from datetime import datetime
@@ -14,7 +15,7 @@ from dnoscanner.infrastructure.firecracker.image import FirecrackerImageBuilder
 from dnoscanner.infrastructure.firecracker.provider import FirecrackerConfig, FirecrackerSandboxProvider
 from dnoscanner.infrastructure.secrets.memory import InMemorySecretVault
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.firecracker]
 IMAGE = "python:3.12-bookworm@sha256:4209fae09a3e20afd863e528bfddc235da5fd5977983e1996cd54cc9a72e6267"
 
 
@@ -95,3 +96,27 @@ async def test_firecracker_executes_task_in_microvm(now: datetime) -> None:
     assert b"network_blocked" in result.stdout
     assert result.outputs[0].payload == b"microvm-result"
     assert not (root / "tasks" / str(task.id)).exists()
+
+    pending = TaskSpec(
+        id=TaskId(new_id()),
+        engagement_id=engagement_id,
+        backend=SandboxBackend.FIRECRACKER,
+        image_digest=IMAGE,
+        command=("python", "-c", "import time; time.sleep(60)"),
+        resources=SandboxResources(memory_mb=512),
+        timeout_seconds=120,
+        created_at=now,
+    )
+    operation = asyncio.create_task(provider.run(pending))
+    api_socket = root / "tasks" / str(pending.id) / "firecracker.sock"
+    for _ in range(100):
+        if await asyncio.to_thread(api_socket.exists):
+            break
+        await asyncio.sleep(0.05)
+    else:
+        operation.cancel()
+        await operation
+        pytest.fail("Firecracker process did not start")
+    operation.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await operation

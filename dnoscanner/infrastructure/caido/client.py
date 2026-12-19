@@ -30,17 +30,86 @@ class CaidoClient:
         self._verify = verify
         self._transport = transport
 
+    async def login_as_guest(self) -> None:
+        data = await self._query("mutation LoginAsGuest { loginAsGuest { token { accessToken } } }")
+        login = data.get("loginAsGuest")
+        if not isinstance(login, dict) or not isinstance(login.get("token"), dict):
+            raise CaidoError("Caido guest login failed")
+        token = login["token"].get("accessToken")
+        if not isinstance(token, str) or not token:
+            raise CaidoError("Caido returned an empty access token")
+        self._token = token
+
+    async def create_temporary_project(self, name: str) -> str:
+        data = await self._query(
+            """
+            mutation CreateProject($input: CreateProjectInput!) {
+              createProject(input: $input) { project { id } error { __typename } }
+            }
+            """,
+            {"input": {"name": name, "temporary": True, "compressed": False}},
+        )
+        result = data.get("createProject")
+        if (
+            not isinstance(result, dict)
+            or result.get("error") is not None
+            or not isinstance(result.get("project"), dict)
+        ):
+            raise CaidoError("Caido could not create a project")
+        project_id = str(result["project"].get("id", ""))
+        if not project_id:
+            raise CaidoError("Caido returned an empty project ID")
+        selected = await self._query(
+            "mutation SelectProject($id: ID!) { selectProject(id: $id) { error { __typename } } }",
+            {"id": project_id},
+        )
+        selection = selected.get("selectProject")
+        if not isinstance(selection, dict) or selection.get("error") is not None:
+            raise CaidoError("Caido could not select the project")
+        return project_id
+
     async def health(self) -> CaidoHealth:
-        data = await self._query("query Viewer { viewer { __typename id } }")
-        viewer = data.get("viewer")
-        if not isinstance(viewer, dict):
-            raise CaidoError("Caido returned no viewer")
+        if self._token:
+            data = await self._query("query Viewer { viewer { __typename } }")
+            viewer = data.get("viewer")
+            if not isinstance(viewer, dict):
+                raise CaidoError("Caido returned no viewer")
+            viewer_type = str(viewer.get("__typename", "unknown"))
+        else:
+            data = await self._query("query Health { __schema { queryType { name } } }")
+            schema = data.get("__schema")
+            if not isinstance(schema, dict) or not isinstance(schema.get("queryType"), dict):
+                raise CaidoError("Caido returned no GraphQL schema")
+            viewer_type = "unknown"
         return CaidoHealth(
             connected=True,
             endpoint=self._endpoint,
-            viewer_type=str(viewer.get("__typename", "unknown")),
+            viewer_type=viewer_type,
             proxy_url=self._proxy_url,
         )
+
+    async def find_request_id(self, host: str, path: str) -> str | None:
+        data = await self._query(
+            """
+            query Requests {
+              requests(first: 100) {
+                edges { node { id host path } }
+              }
+            }
+            """,
+            {"includeRequestRaw": False, "includeResponseRaw": False},
+        )
+        requests = data.get("requests")
+        if not isinstance(requests, dict) or not isinstance(requests.get("edges"), list):
+            raise CaidoError("Caido returned an invalid request list")
+        for edge in reversed(requests["edges"]):
+            if not isinstance(edge, dict) or not isinstance(edge.get("node"), dict):
+                continue
+            node = edge["node"]
+            if node.get("host") == host and node.get("path") == path:
+                request_id = str(node.get("id", ""))
+                return request_id or None
+        return None
 
     async def publish_finding(self, request_id: str, finding: Finding) -> CaidoFindingReceipt:
         query = """
@@ -71,7 +140,11 @@ class CaidoClient:
             },
         )
         result = data.get("createFinding")
-        if not isinstance(result, dict) or result.get("error") is not None or not isinstance(result.get("finding"), dict):
+        if (
+            not isinstance(result, dict)
+            or result.get("error") is not None
+            or not isinstance(result.get("finding"), dict)
+        ):
             raise CaidoError("Caido rejected the finding")
         caido_id = str(result["finding"].get("id", ""))
         if not caido_id:

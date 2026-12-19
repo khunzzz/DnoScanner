@@ -18,7 +18,7 @@ from dnoscanner.domain.verification import VerificationProfile
 from dnoscanner.infrastructure.temporal.verification import VerificationActivities, VerificationWorkflow
 from tests.application.test_verification import FakeVerifier, setup
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.temporal]
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")

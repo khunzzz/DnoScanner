@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import struct
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -151,13 +152,16 @@ async def test_report_export_and_offline_zip_verification(scope: Scope, now: dat
     exported = await reporting.export(
         workspace_id,
         engagement.id,
-        ("json", "md", "html", "zip"),
+        ("json", "md", "html", "zip", "sarif"),
         finding_id=confirmed.id,
     )
 
     assert b"Cross-role" in exported["json"]
     assert b"<script>" not in exported["html"]
     assert b"&lt;script&gt;" in exported["html"]
+    sarif = json.loads(exported["sarif"])
+    assert sarif["version"] == "2.1.0"
+    assert sarif["runs"][0]["results"][0]["partialFingerprints"]["dnoscannerFindingId"] == str(confirmed.id)
     result = verify_evidence_package(exported["zip"])
     assert result.valid and result.artifact_count == 2
 
@@ -179,3 +183,33 @@ async def test_report_export_and_offline_zip_verification(scope: Scope, now: dat
     verified = CliRunner().invoke(cli, ["evidence", "verify", str(archive_path)])
     assert verified.exit_code == 0
     assert '"valid": true' in verified.output
+
+
+def test_offline_zip_rejects_oversized_metadata_before_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("manifest.json", b"{}")
+    payload = bytearray(buffer.getvalue())
+    central_header = payload.rfind(b"PK\x01\x02")
+    assert central_header >= 0
+    struct.pack_into("<I", payload, central_header + 24, 100_000_001)
+
+    def unexpected_read(*args: object) -> bytes:
+        raise AssertionError("Archive content must not be read after failed preflight")
+
+    monkeypatch.setattr(zipfile.ZipFile, "read", unexpected_read)
+    result = verify_evidence_package(bytes(payload))
+
+    assert not result.valid
+    assert "Metadata exceeds size limit: manifest.json" in result.issues
+
+
+def test_offline_zip_rejects_backslash_traversal() -> None:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("..\\evil", b"bad")
+
+    result = verify_evidence_package(buffer.getvalue())
+
+    assert not result.valid
+    assert any("Unsafe archive path" in issue for issue in result.issues)

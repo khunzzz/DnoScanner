@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import timedelta
-from typing import Any
+from typing import Any, TypeVar, cast
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
@@ -20,6 +20,8 @@ from dnoscanner.contracts.workflows import (
 from dnoscanner.domain.ids import ExecutionId
 from dnoscanner.domain.ledger import ExecutionRecord, ExecutionState
 from dnoscanner.ports.execution import ExecutorOutcome, ExecutorResult
+
+ActivityResult = TypeVar("ActivityResult")
 
 
 @workflow.defn
@@ -77,7 +79,7 @@ class IntentWorkflow:
                 result_type=ExecutorResult,
                 maximum_attempts=1,
                 start_to_close_timeout=self._execution_timeout(input),
-                heartbeat_timeout=None,
+                heartbeat_timeout=timedelta(seconds=20),
             )
         except ActivityError as exc:
             result = ExecutorResult(
@@ -218,24 +220,31 @@ class IntentWorkflow:
         arg: Any = None,
         *,
         args: Sequence[Any] | None = None,
-        result_type: type[Any],
+        result_type: type[ActivityResult],
         maximum_attempts: int = 3,
         start_to_close_timeout: timedelta = timedelta(seconds=30),
         heartbeat_timeout: timedelta | None = None,
-    ) -> Any:
+    ) -> ActivityResult:
         if args is None:
-            return await workflow.execute_activity(
+            return cast(
+                ActivityResult,
+                await workflow.execute_activity(
+                    name,
+                    arg,
+                    result_type=result_type,
+                    start_to_close_timeout=start_to_close_timeout,
+                    heartbeat_timeout=heartbeat_timeout,
+                    retry_policy=RetryPolicy(maximum_attempts=maximum_attempts),
+                ),
+            )
+        return cast(
+            ActivityResult,
+            await workflow.execute_activity(
                 name,
-                arg,
+                args=args,
                 result_type=result_type,
                 start_to_close_timeout=start_to_close_timeout,
                 heartbeat_timeout=heartbeat_timeout,
                 retry_policy=RetryPolicy(maximum_attempts=maximum_attempts),
-            )
-        return await workflow.execute_activity(
-            name,
-            args=args,
-            result_type=result_type,
-            start_to_close_timeout=start_to_close_timeout,
-            retry_policy=RetryPolicy(maximum_attempts=maximum_attempts),
+            ),
         )

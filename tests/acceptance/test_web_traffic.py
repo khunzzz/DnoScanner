@@ -3,13 +3,11 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
-import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
 
-import psycopg
 import pytest
 import pytest_asyncio
 from click.testing import CliRunner
@@ -35,13 +33,9 @@ from dnoscanner.infrastructure.temporal.workflows import IntentWorkflow
 from dnoscanner.ports.clock import SystemClock
 from dnoscanner.ports.sessions import SessionUpdate, SessionValidation
 from dnoscanner.settings import get_settings
-from tests.infrastructure.test_temporal_workflows import wait_for_approval
+from tests.temporal_support import wait_for_approval
 
-pytestmark = pytest.mark.integration
-DSN = os.getenv(
-    "DNOSCANNER_TEST_DATABASE_DSN",
-    "postgresql://dnoscanner:dnoscanner@127.0.0.1:55433/dnoscanner",
-)
+pytestmark = [pytest.mark.integration, pytest.mark.postgres, pytest.mark.temporal]
 
 
 class LabHandler(BaseHTTPRequestHandler):
@@ -102,17 +96,9 @@ def lab_server():
         server.server_close()
 
 
-@pytest.fixture(scope="module", autouse=True)
-def migrated_schema() -> None:
-    asyncio.run(PostgresMigrator(DSN).apply())
-
-    async def clean() -> None:
-        async with await psycopg.AsyncConnection.connect(DSN) as connection:
-            await connection.execute(
-                "TRUNCATE request_gates, request_gate_totals, outbox, inbox, domain_events, domain_aggregates, domain_graphs RESTART IDENTITY CASCADE"
-            )
-
-    asyncio.run(clean())
+@pytest.fixture(autouse=True)
+def migrated_schema(test_database_dsn: str) -> None:
+    asyncio.run(PostgresMigrator(test_database_dsn).apply())
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
@@ -167,6 +153,7 @@ async def test_web_traffic_acceptance(
     lab_server: ThreadingHTTPServer,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    test_database_dsn: str,
 ) -> None:
     origin = Origin.parse(f"http://127.0.0.1:{lab_server.server_port}")
     scope = Scope(
@@ -180,11 +167,11 @@ async def test_web_traffic_acceptance(
     vault = LocalSecretVault(tmp_path / "vault")
     strategy = RefreshingStaticStrategy(vault)
     core = build_web_core(
-        PostgresUnitOfWorkFactory(DSN),
+        PostgresUnitOfWorkFactory(test_database_dsn),
         LocalArtifactStore(tmp_path / "artifacts"),
         vault,
         clock,
-        PostgresRequestGate(DSN),
+        PostgresRequestGate(test_database_dsn),
         HttpxTransport(),
         strategies=(strategy,),
     )
@@ -209,7 +196,7 @@ async def test_web_traffic_acceptance(
 
     har_path = tmp_path / "lab.har"
     har_path.write_bytes(make_har(origin))
-    monkeypatch.setenv("DNOSCANNER_DATABASE__DSN", DSN)
+    monkeypatch.setenv("DNOSCANNER_DATABASE__DSN", test_database_dsn)
     monkeypatch.setenv("DNOSCANNER_ARTIFACT_ROOT", str(tmp_path / "artifacts"))
     monkeypatch.setenv("DNOSCANNER_VAULT_ROOT", str(tmp_path / "vault"))
     get_settings.cache_clear()
@@ -305,7 +292,7 @@ async def test_web_traffic_acceptance(
     assert core.traffic is not None
     exchanges = await core.traffic.list(workspace.id, engagement.id, role="user_a")
     assert sorted(exchange.status_code for exchange in exchanges if exchange.status_code is not None) == [200, 200, 401]
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         coverage = await uow.coverage.list(workspace.id, engagement.id)
         assert all(item.state == CoverageState.COVERED for item in coverage)
         assert await uow.request_templates.get(uuid4(), template_ids[0]) is None

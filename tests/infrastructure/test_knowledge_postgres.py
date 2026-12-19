@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-import psycopg
 import pytest
 
 from dnoscanner.application.evidence import EvidenceService
@@ -20,19 +18,12 @@ from dnoscanner.infrastructure.persistence.memory import InMemoryState, InMemory
 from dnoscanner.infrastructure.postgres.migrator import PostgresMigrator
 from dnoscanner.infrastructure.secrets.memory import InMemorySecretVault
 
-pytestmark = pytest.mark.integration
-DSN = os.getenv("DNOSCANNER_TEST_DATABASE_DSN", "postgresql://dnoscanner:dnoscanner@127.0.0.1:55433/dnoscanner")
+pytestmark = [pytest.mark.integration, pytest.mark.postgres]
 
 
-@pytest.fixture(scope="module", autouse=True)
-def migrated_schema() -> None:
-    asyncio.run(PostgresMigrator(DSN).apply())
-
-    async def clean() -> None:
-        async with await psycopg.AsyncConnection.connect(DSN) as connection:
-            await connection.execute("TRUNCATE knowledge_documents")
-
-    asyncio.run(clean())
+@pytest.fixture(autouse=True)
+def migrated_schema(test_database_dsn: str) -> None:
+    asyncio.run(PostgresMigrator(test_database_dsn).apply())
 
 
 class FixedClock:
@@ -44,11 +35,13 @@ class FixedClock:
 
 
 @pytest.mark.asyncio
-async def test_postgres_knowledge_fts_and_citations(scope: Scope, now: datetime, tmp_path: Path) -> None:
+async def test_postgres_knowledge_fts_and_citations(
+    scope: Scope, now: datetime, tmp_path: Path, test_database_dsn: str
+) -> None:
     state = InMemoryState()
     workspace_id = new_id()
     vault = InMemorySecretVault()
-    reference = await vault.create(EngagementId(workspace_id), DSN.encode())
+    reference = await vault.create(EngagementId(workspace_id), test_database_dsn.encode())
     service = KnowledgeService(
         lambda: InMemoryUnitOfWork(state),
         KnowledgeProviderFactory(vault),

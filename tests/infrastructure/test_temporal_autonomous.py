@@ -23,7 +23,7 @@ from dnoscanner.infrastructure.temporal.autonomous import AutonomousWorkflow
 from dnoscanner.ports.agents import PlannerProposal, PlanningContext
 from dnoscanner.ports.execution import ExecutorOutcome, ExecutorResult
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.temporal]
 
 
 class FixedClock:

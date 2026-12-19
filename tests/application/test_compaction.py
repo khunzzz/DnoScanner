@@ -1,102 +1,20 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
-from dnoscanner.application.compaction import ContextCompactor
-from dnoscanner.cli import cli
-from dnoscanner.contracts.context import (
-    ArtifactSlice,
-    ContextSection,
-    EvidenceReference,
-    ObservationView,
+from dnoscanner.application.compaction import (
+    CompactionQualityError,
+    CompactionResult,
+    ContextCompactor,
+    validate_compaction,
 )
-from dnoscanner.domain.common import Fingerprint, canonical_json
-from dnoscanner.domain.evidence import EvidenceRole
-from dnoscanner.domain.ids import ArtifactId, EvidenceId, ObservationId, new_id
+from dnoscanner.cli import cli
 from dnoscanner.ports.agents import PlanningContext
-
-
-def make_context() -> PlanningContext:
-    now = datetime.now(UTC)
-    summary = "Repeated response structure " + "x" * 300
-    evidence_1 = EvidenceId(new_id())
-    evidence_2 = EvidenceId(new_id())
-    observations = (
-        ObservationView(
-            id=ObservationId(new_id()),
-            source="http.replay",
-            summary=summary,
-            observed_at=now,
-            evidence_ids=(evidence_1,),
-        ),
-        ObservationView(
-            id=ObservationId(new_id()),
-            source="http.replay",
-            summary=summary,
-            observed_at=now,
-            evidence_ids=(evidence_2,),
-        ),
-        ObservationView(
-            id=ObservationId(new_id()),
-            source="operator.note",
-            summary="Different fact",
-            observed_at=now,
-            evidence_ids=(),
-        ),
-    )
-    digest = Fingerprint.for_bytes(b"same response")
-    slices = tuple(
-        ArtifactSlice(
-            evidence_id=evidence_id,
-            artifact_id=ArtifactId(new_id()),
-            sha256=digest,
-            media_type="text/plain",
-            text="same response " + "y" * 300,
-            truncated=False,
-        )
-        for evidence_id in (evidence_1, evidence_2)
-    )
-    references = tuple(
-        EvidenceReference(
-            id=evidence_id,
-            artifact_id=artifact_id,
-            role=EvidenceRole.CONTEXT,
-            source="test",
-            sha256=digest,
-            size=100,
-            captured_at=now,
-            target_build="build-1",
-            session_version="1",
-        )
-        for evidence_id, artifact_id in ((evidence_1, ArtifactId(new_id())), (evidence_2, ArtifactId(new_id())))
-    )
-    sections = (
-        ContextSection(name="operator_goals", content_json=canonical_json(["Preserve this goal"])),
-        ContextSection(
-            name="observations",
-            content_json=canonical_json([item.model_dump(mode="json", exclude_defaults=True) for item in observations]),
-        ),
-        ContextSection(
-            name="artifact_slices",
-            content_json=canonical_json([item.model_dump(mode="json") for item in slices]),
-        ),
-    )
-    return PlanningContext(
-        engagement_id=new_id(),
-        state_hash=Fingerprint.create("test", "state"),
-        goals=(),
-        coverage=(),
-        hypotheses=(),
-        active_intents=(),
-        evidence=references,
-        observations=observations,
-        artifact_slices=slices,
-        sections=sections,
-    )
+from tests.factories import make_context
 
 
 def test_context_compaction_preserves_references_and_is_idempotent() -> None:
@@ -137,3 +55,40 @@ def test_compaction_cli_writes_optimized_context_and_report(tmp_path: Path) -> N
     optimized = PlanningContext.model_validate_json(output_path.read_bytes())
     assert len(optimized.observations) == 2
     assert len(optimized.artifact_slices) == 1
+
+
+def test_compaction_benchmark_and_profile_cli(tmp_path: Path) -> None:
+    context_path = tmp_path / "context.json"
+    report_path = tmp_path / "benchmark.json"
+    profile_path = tmp_path / "profile.txt"
+    context_path.write_text(make_context().model_dump_json(), encoding="utf-8")
+
+    benchmark = CliRunner().invoke(
+        cli,
+        ["eval", "benchmark", str(context_path), "--iterations", "5", "--output", str(report_path)],
+    )
+    profile = CliRunner().invoke(
+        cli,
+        ["eval", "profile", str(context_path), "--iterations", "2", "--output", str(profile_path)],
+    )
+
+    assert benchmark.exit_code == 0, benchmark.output
+    report = json.loads(report_path.read_bytes())
+    assert report["iterations"] == 5
+    assert report["dataset_hash"]
+    assert report["p95_duration_us"] >= report["median_duration_us"] >= 0
+    assert report["optimization"]["evidence_reference_recall"] == 1
+    assert profile.exit_code == 0, profile.output
+    assert "compact" in profile_path.read_text(encoding="utf-8")
+
+
+def test_compaction_quality_gate_rejects_reference_loss() -> None:
+    result = ContextCompactor().compact(make_context())
+    degraded = CompactionResult(
+        context=result.context,
+        baseline=result.baseline,
+        metrics=result.metrics.model_copy(update={"evidence_reference_recall": 0.5}),
+    )
+
+    with pytest.raises(CompactionQualityError, match="evidence"):
+        validate_compaction(degraded)

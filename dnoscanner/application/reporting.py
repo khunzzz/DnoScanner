@@ -7,8 +7,15 @@ from collections.abc import Callable
 from datetime import datetime
 
 from dnoscanner.application.errors import AggregateNotFound
+from dnoscanner.application.har_export import build_har
+from dnoscanner.application.sarif import build_sarif
 from dnoscanner.application.unit_of_work import UnitOfWork
-from dnoscanner.contracts.reporting import EngagementReport, EvidenceManifestEntry, EvidencePackageManifest
+from dnoscanner.contracts.reporting import (
+    EngagementReport,
+    EvidenceManifestEntry,
+    EvidencePackageManifest,
+    ReportFormat,
+)
 from dnoscanner.domain.common import canonical_json
 from dnoscanner.domain.coverage import CoverageRecord, CoverageState, WebCoverageCell
 from dnoscanner.domain.evidence import Evidence
@@ -71,28 +78,48 @@ class ReportingService:
     ) -> dict[str, bytes]:
         report = await self.build(workspace_id, engagement_id, finding_id=finding_id)
         result = {}
-        for format_name in formats:
-            if format_name == "json":
-                result["json"] = canonical_json(report.model_dump(mode="json")).encode("utf-8")
-            elif format_name == "md":
-                result["md"] = self.markdown(report).encode("utf-8")
-            elif format_name == "html":
-                result["html"] = self.html(report).encode("utf-8")
-            elif format_name == "zip":
-                result["zip"] = await self.package(report, workspace_id)
-            else:
-                raise ValueError(f"Unsupported report format: {format_name}")
+        for value in formats:
+            format_name = ReportFormat(value)
+            match format_name:
+                case ReportFormat.JSON:
+                    result[format_name.value] = canonical_json(report.model_dump(mode="json")).encode("utf-8")
+                case ReportFormat.MD:
+                    result[format_name.value] = self.markdown(report).encode("utf-8")
+                case ReportFormat.HTML:
+                    result[format_name.value] = self.html(report).encode("utf-8")
+                case ReportFormat.ZIP:
+                    result[format_name.value] = await self.package(report, workspace_id)
+                case ReportFormat.SARIF:
+                    result[format_name.value] = canonical_json(build_sarif(report)).encode("utf-8")
+                case ReportFormat.HAR:
+                    result[format_name.value] = await self._har(workspace_id, engagement_id)
+                case _:
+                    raise ValueError(f"Unsupported report format: {format_name}")
         return result
+
+    async def _har(self, workspace_id: WorkspaceId, engagement_id: EngagementId) -> bytes:
+        async with self._uow_factory() as uow:
+            exchanges = await uow.traffic.list(workspace_id, engagement_id)
+            evidence_ids = tuple(dict.fromkeys(item for exchange in exchanges for item in exchange.evidence_ids))
+            evidence_items = await uow.evidence.get_many(workspace_id, evidence_ids)
+            await uow.commit()
+        evidence = {item.id: item for item in evidence_items}
+        missing = next((item for item in evidence_ids if item not in evidence), None)
+        if missing is not None:
+            raise AggregateNotFound("evidence", missing)
+        payloads = {item.id: await self._artifacts.get(item.artifact) for item in evidence_items}
+        return canonical_json(build_har(exchanges, evidence, payloads)).encode("utf-8")
 
     async def package(self, report: EngagementReport, workspace_id: WorkspaceId) -> bytes:
         async with self._uow_factory() as uow:
-            evidence_by_id = {}
-            for finding in report.findings:
-                for use in finding.evidence:
-                    evidence = await uow.evidence.get(workspace_id, use.evidence_id)
-                    if evidence is None:
-                        raise AggregateNotFound("evidence", use.evidence_id)
-                    evidence_by_id[evidence.id] = evidence
+            evidence_ids = tuple(
+                dict.fromkeys(use.evidence_id for finding in report.findings for use in finding.evidence)
+            )
+            evidence_records = await uow.evidence.get_many(workspace_id, evidence_ids)
+            evidence_by_id = {item.id: item for item in evidence_records}
+            for evidence_id in evidence_ids:
+                if evidence_id not in evidence_by_id:
+                    raise AggregateNotFound("evidence", evidence_id)
             await uow.commit()
         entries = tuple(
             self._manifest_entry(evidence)

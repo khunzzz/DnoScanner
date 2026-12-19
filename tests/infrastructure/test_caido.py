@@ -12,34 +12,16 @@ import pytest
 
 from dnoscanner.application.caido import CaidoService
 from dnoscanner.contracts.caido import CaidoFindingReceipt
-from dnoscanner.domain.evidence import EvidenceRole
 from dnoscanner.domain.execution import Action, ActionSpec
-from dnoscanner.domain.finding import EvidenceUse, Finding
-from dnoscanner.domain.ids import AssetId, EvidenceId, IntentId, new_id
+from dnoscanner.domain.finding import Finding
+from dnoscanner.domain.ids import IntentId, new_id
 from dnoscanner.infrastructure.caido.client import CaidoClient
 from dnoscanner.infrastructure.http.executor import HttpReplayExecutor
 from dnoscanner.infrastructure.http.transport import HttpxTransport
 from dnoscanner.infrastructure.persistence.memory import InMemoryState, InMemoryUnitOfWork
 from dnoscanner.ports.execution import ResolvedEndpoint
 from dnoscanner.ports.http import HttpRequestData
-
-
-def confirmed_finding(now: datetime) -> Finding:
-    proof = EvidenceUse(EvidenceId(new_id()), EvidenceRole.PROOF)
-    verification = EvidenceUse(EvidenceId(new_id()), EvidenceRole.VERIFICATION)
-    finding = Finding.draft(
-        new_id(),
-        (AssetId(new_id()),),
-        "object ownership",
-        "authz",
-        "account",
-        "Cross-tenant object read",
-        "Another tenant object was returned",
-        "Enforce ownership",
-        demonstrated_impact="Private object read",
-        created_at=now,
-    )
-    return finding.submit((proof,), now).start_validation(now).confirm((proof, verification), "retested", now)
+from tests.factories import confirmed_finding
 
 
 @pytest.mark.asyncio
@@ -51,6 +33,17 @@ async def test_caido_graphql_health_and_finding_export(now: datetime) -> None:
         payload = json.loads(request.content)
         if "query Viewer" in payload["query"]:
             return httpx.Response(200, json={"data": {"viewer": {"__typename": "ScriptUser", "id": "1"}}})
+        if "query Requests" in payload["query"]:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "requests": {
+                            "edges": [{"node": {"id": "request-1", "host": "example.com", "path": "/account"}}]
+                        }
+                    }
+                },
+            )
         return httpx.Response(
             200,
             json={"data": {"createFinding": {"error": None, "finding": {"id": "caido-1", "dedupeKey": "key"}}}},
@@ -64,13 +57,15 @@ async def test_caido_graphql_health_and_finding_export(now: datetime) -> None:
     )
     health = await client.health()
     finding = confirmed_finding(now)
-    receipt = await client.publish_finding("request-1", finding)
+    request_id = await client.find_request_id("example.com", "/account")
+    assert request_id == "request-1"
+    receipt = await client.publish_finding(request_id, finding)
 
     assert health.connected and health.viewer_type == "ScriptUser"
     assert receipt.finding_id == finding.id
     assert receipt.caido_finding_id == "caido-1"
     assert all(request.headers["Authorization"] == "Bearer private-pat" for request in requests)
-    finding_payload = json.loads(requests[1].content)
+    finding_payload = json.loads(requests[-1].content)
     assert finding_payload["variables"]["input"]["dedupeKey"] == f"dnoscanner:{finding.id}"
     assert finding_payload["variables"]["requestId"] == "request-1"
 
@@ -160,6 +155,11 @@ async def test_caido_proxy_receives_absolute_request_without_target_connection()
         server.server_close()
 
     assert response.status_code == 200
+    assert response.connection is not None
+    assert response.connection.kind.value == "proxy"
+    assert response.connection.connected.host == "127.0.0.1"
+    assert response.connection.connected.port == server.server_port
+    assert response.connection.transformations == ("caido",)
     assert ProxyHandler.requests == [("http://example.test/private", "example.test")]
 
 

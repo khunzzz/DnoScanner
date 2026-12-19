@@ -4,54 +4,74 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from psycopg_pool import AsyncConnectionPool
+
 from dnoscanner.application.actions import ActionService
 from dnoscanner.application.analyst import EngagementAnalystService
 from dnoscanner.application.autonomous import AutonomousService
+from dnoscanner.application.backup import BackupService
 from dnoscanner.application.browser import BrowserService
 from dnoscanner.application.caido import CaidoService
 from dnoscanner.application.context import ContextCompiler
 from dnoscanner.application.domain_packs import DomainPackService
 from dnoscanner.application.engagements import EngagementService
 from dnoscanner.application.evidence import EvidenceService
+from dnoscanner.application.extensions import ExtensionRegistry
 from dnoscanner.application.findings import FindingService
 from dnoscanner.application.har import HarImportService
 from dnoscanner.application.identity import IdentityFactory
 from dnoscanner.application.knowledge import KnowledgeService
+from dnoscanner.application.manual import InterceptService
 from dnoscanner.application.observations import ObservationService
+from dnoscanner.application.oob import OOBService
 from dnoscanner.application.planning import PlanningService
+from dnoscanner.application.publications import ExtensionPublicationService
 from dnoscanner.application.registration import RegistrationService
 from dnoscanner.application.replay import ReplayService
 from dnoscanner.application.reporting import ReportingService
+from dnoscanner.application.retention import RetentionService
 from dnoscanner.application.sandbox import SandboxService
 from dnoscanner.application.sessions import SessionBroker, StorageStateService
 from dnoscanner.application.severity import SeverityService
+from dnoscanner.application.source import SourceService
+from dnoscanner.application.source_queries import SourceQueryService
 from dnoscanner.application.traffic import TrafficService
 from dnoscanner.application.unit_of_work import UnitOfWork
 from dnoscanner.application.validator import FindingValidator
 from dnoscanner.application.verification import VerificationService
 from dnoscanner.application.watch import WatchService
 from dnoscanner.application.web_surface import WebSurfaceService
+from dnoscanner.application.workers import WorkerRegistry
 from dnoscanner.contracts.sandbox import SandboxBackend
 from dnoscanner.domain.knowledge import KnowledgeSource
 from dnoscanner.infrastructure.artifacts.local import LocalArtifactStore
 from dnoscanner.infrastructure.browser.executor import PlaywrightBrowserExecutor
-from dnoscanner.infrastructure.browser.playwright import PlaywrightBrowserEngine
+from dnoscanner.infrastructure.browser.sandbox import SandboxedBrowserEngine
 from dnoscanner.infrastructure.execution.router import RoutedActionExecutor
-from dnoscanner.infrastructure.firecracker.provider import FirecrackerConfig, FirecrackerSandboxProvider
+from dnoscanner.infrastructure.extensions.checks import SandboxExtensionChecks
+from dnoscanner.infrastructure.firecracker.provider import FirecrackerConfig
 from dnoscanner.infrastructure.http.executor import HttpReplayExecutor
 from dnoscanner.infrastructure.http.transport import HttpxTransport
 from dnoscanner.infrastructure.importers.har import HarJsonParser
 from dnoscanner.infrastructure.knowledge.factory import KnowledgeProviderFactory
 from dnoscanner.infrastructure.persistence.memory import InMemoryState, InMemoryUnitOfWork
+from dnoscanner.infrastructure.postgres.backup import PostgresBackupStore
+from dnoscanner.infrastructure.postgres.pool import create_postgres_pool
 from dnoscanner.infrastructure.postgres.repository import PostgresUnitOfWorkFactory
+from dnoscanner.infrastructure.protocols.executor import ProtocolReplayExecutor
+from dnoscanner.infrastructure.protocols.http import HttpxProtocolAdapter
+from dnoscanner.infrastructure.protocols.sse import ServerSentEventsAdapter
+from dnoscanner.infrastructure.protocols.websocket import WebSocketProtocolAdapter
 from dnoscanner.infrastructure.rate_limits.memory import InMemoryRequestGate
 from dnoscanner.infrastructure.rate_limits.postgres import PostgresRequestGate
 from dnoscanner.infrastructure.registration.executor import RegistrationExecutor
-from dnoscanner.infrastructure.sandbox.docker import DockerSandboxProvider
 from dnoscanner.infrastructure.sandbox.executor import SandboxExecutor
+from dnoscanner.infrastructure.sandbox.factory import build_sandbox_providers
 from dnoscanner.infrastructure.secrets.local import LocalSecretVault
 from dnoscanner.infrastructure.secrets.memory import InMemorySecretVault
 from dnoscanner.infrastructure.sessions.static import StaticSessionStrategy
+from dnoscanner.infrastructure.source.local import LocalDirectorySourceProvider
+from dnoscanner.infrastructure.source.python import PythonSourceAnalyzer
 from dnoscanner.infrastructure.temporal.activities import CoreActivities
 from dnoscanner.infrastructure.temporal.autonomous import AutonomousActivities, AutonomousWorkflow
 from dnoscanner.infrastructure.temporal.engagement import EngagementWorkflow
@@ -119,11 +139,17 @@ class CoreContainer:
     knowledge: KnowledgeService
     registration: RegistrationService
     watch: WatchService
+    workers: WorkerRegistry
+    oob: OOBService
+    source: SourceService
+    source_queries: SourceQueryService
+    retention: RetentionService
     state: InMemoryState | None = None
     har_import: HarImportService | None = None
     storage_states: StorageStateService | None = None
     sessions: SessionBroker | None = None
     replay: ReplayService | None = None
+    intercepts: InterceptService | None = None
     traffic: TrafficService | None = None
     web_surface: WebSurfaceService | None = None
     browser: BrowserService | None = None
@@ -131,6 +157,13 @@ class CoreContainer:
     sandbox_providers: dict[SandboxBackend, SandboxProvider] | None = None
     vault: SecretVault | None = None
     caido: CaidoService | None = None
+    publications: ExtensionPublicationService | None = None
+    backup: BackupService | None = None
+    database_pool: AsyncConnectionPool | None = None
+
+    async def close(self) -> None:
+        if self.database_pool is not None:
+            await self.database_pool.close()
 
     def activity_handlers(self) -> tuple[Callable[..., Awaitable[object]], ...]:
         activities = self.core_activities
@@ -164,8 +197,10 @@ def build_core(
     shadow_mode: bool = False,
     analyst: AnalystRuntime | None = None,
     vault: SecretVault | None = None,
+    database_pool: AsyncConnectionPool | None = None,
 ) -> CoreContainer:
     actions = ActionService(uow_factory, clock)
+    evidence = EvidenceService(uow_factory, artifacts, clock)
     verification = VerificationService(uow_factory, clock, FindingValidator(artifacts), verifier)
     planning = PlanningService(
         uow_factory,
@@ -181,7 +216,7 @@ def build_core(
         engagements=EngagementService(uow_factory, clock),
         actions=actions,
         planning=planning,
-        evidence=EvidenceService(uow_factory, artifacts, clock),
+        evidence=evidence,
         observations=ObservationService(uow_factory, clock),
         findings=FindingService(uow_factory, clock),
         verification=verification,
@@ -206,7 +241,13 @@ def build_core(
         ),
         registration=RegistrationService(uow_factory, clock),
         watch=WatchService(uow_factory),
+        workers=WorkerRegistry(uow_factory, clock),
+        oob=OOBService(uow_factory, evidence, clock),
+        source=SourceService(uow_factory, LocalDirectorySourceProvider(), PythonSourceAnalyzer(), evidence, clock),
+        source_queries=SourceQueryService(uow_factory, artifacts, PythonSourceAnalyzer()),
+        retention=RetentionService(uow_factory, artifacts, clock),
         state=state,
+        database_pool=database_pool,
     )
 
 
@@ -220,6 +261,7 @@ def build_web_core(
     *,
     browser_engine: BrowserEngine | None = None,
     sandbox_providers: dict[SandboxBackend, SandboxProvider] | None = None,
+    extension_backend: SandboxBackend = SandboxBackend.GVISOR,
     mailbox: MailboxProvider | None = None,
     registration_browser: RegistrationBrowser | None = None,
     email_domain: str = "test.local",
@@ -230,11 +272,12 @@ def build_web_core(
     strategies: tuple[SessionStrategy, ...] = (StaticSessionStrategy(),),
     state: InMemoryState | None = None,
     caido_gateway: CaidoGateway | None = None,
+    database_pool: AsyncConnectionPool | None = None,
 ) -> CoreContainer:
     evidence = EvidenceService(uow_factory, artifacts, clock)
     observations = ObservationService(uow_factory, clock)
     sessions = SessionBroker(uow_factory, vault, strategies, clock)
-    traffic = TrafficService(uow_factory)
+    traffic = TrafficService(uow_factory, observations, clock)
     http_executor = HttpReplayExecutor(
         uow_factory,
         vault,
@@ -248,7 +291,17 @@ def build_web_core(
         clock,
         proxy_chain=("caido",) if caido_gateway is not None else (),
     )
-    routes: dict[str, ActionExecutor] = {"http.": http_executor}
+    routes: dict[str, ActionExecutor] = {
+        "http.": http_executor,
+        "protocol.": ProtocolReplayExecutor(
+            http_executor,
+            (
+                HttpxProtocolAdapter(transport),
+                ServerSentEventsAdapter(transport),
+                WebSocketProtocolAdapter(),
+            ),
+        ),
+    }
     if browser_engine is not None:
         routes["browser."] = PlaywrightBrowserExecutor(
             uow_factory,
@@ -293,7 +346,17 @@ def build_web_core(
         shadow_mode=shadow_mode,
         analyst=analyst,
         vault=vault,
+        database_pool=database_pool,
     )
+    publications = None
+    if sandbox_providers is not None and extension_backend in sandbox_providers:
+        publications = ExtensionPublicationService(
+            uow_factory,
+            ExtensionRegistry(),
+            SandboxExtensionChecks(sandbox_providers[extension_backend], extension_backend, clock),
+            clock,
+        )
+    replay = ReplayService(uow_factory, clock)
     return replace(
         core,
         har_import=HarImportService(
@@ -307,7 +370,8 @@ def build_web_core(
         ),
         storage_states=StorageStateService(uow_factory, vault, clock),
         sessions=sessions,
-        replay=ReplayService(uow_factory, clock),
+        replay=replay,
+        intercepts=InterceptService(uow_factory, replay, clock),
         traffic=traffic,
         web_surface=WebSurfaceService(
             uow_factory,
@@ -324,6 +388,7 @@ def build_web_core(
         sandbox_providers=sandbox_providers,
         vault=vault,
         caido=CaidoService(uow_factory, caido_gateway) if caido_gateway is not None else None,
+        publications=publications,
     )
 
 
@@ -388,13 +453,21 @@ def postgres_core(
     agents: AgentRuntime,
     verifier: VerifierRuntime,
 ) -> CoreContainer:
-    return build_core(
-        PostgresUnitOfWorkFactory(dsn),
-        LocalArtifactStore(artifact_root),
+    pool = create_postgres_pool(dsn)
+    artifacts = LocalArtifactStore(artifact_root)
+    uow_factory = PostgresUnitOfWorkFactory(dsn, pool=pool)
+    core = build_core(
+        uow_factory,
+        artifacts,
         clock,
         executor,
         agents,
         verifier,
+        database_pool=pool,
+    )
+    return replace(
+        core,
+        backup=BackupService(uow_factory, PostgresBackupStore(dsn), artifacts, clock),
     )
 
 
@@ -406,6 +479,8 @@ def postgres_web(
     *,
     transport: HttpTransport | None = None,
     browser_engine: BrowserEngine | None = None,
+    browser_image_digest: str | None = None,
+    browser_backend: SandboxBackend = SandboxBackend.GVISOR,
     sandbox_proxy_image: str | None = None,
     firecracker: FirecrackerConfig | None = None,
     mailbox: MailboxProvider | None = None,
@@ -419,35 +494,30 @@ def postgres_web(
 ) -> CoreContainer:
     artifact_store = LocalArtifactStore(artifact_root)
     vault = LocalSecretVault(vault_root)
-    sandbox_root = vault_root.parent / "sandbox"
-    providers: dict[SandboxBackend, SandboxProvider] = {
-        SandboxBackend.DOCKER: DockerSandboxProvider(
-            sandbox_root, artifact_store, vault, proxy_image=sandbox_proxy_image
-        ),
-        SandboxBackend.GVISOR: DockerSandboxProvider(
-            sandbox_root,
+    providers = build_sandbox_providers(
+        vault_root.parent / "sandbox",
+        artifact_store,
+        vault,
+        proxy_image=sandbox_proxy_image,
+        firecracker=firecracker,
+    )
+    if browser_engine is None and browser_image_digest is not None:
+        browser_engine = SandboxedBrowserEngine(
+            providers[browser_backend],
             artifact_store,
             vault,
-            backend=SandboxBackend.GVISOR,
-            runtime="runsc",
-            proxy_image=sandbox_proxy_image,
-        ),
-    }
-    if firecracker is not None:
-        providers[SandboxBackend.FIRECRACKER] = FirecrackerSandboxProvider(
-            vault_root.parent / "firecracker",
-            firecracker,
-            artifact_store,
-            vault,
+            browser_image_digest,
         )
-    return build_web_core(
-        PostgresUnitOfWorkFactory(dsn),
+    pool = create_postgres_pool(dsn)
+    uow_factory = PostgresUnitOfWorkFactory(dsn, pool=pool)
+    core = build_web_core(
+        uow_factory,
         artifact_store,
         vault,
         clock,
-        PostgresRequestGate(dsn),
+        PostgresRequestGate(dsn, pool=pool),
         transport if transport is not None else HttpxTransport(),
-        browser_engine=browser_engine if browser_engine is not None else PlaywrightBrowserEngine(),
+        browser_engine=browser_engine,
         mailbox=mailbox,
         registration_browser=registration_browser,
         email_domain=email_domain,
@@ -457,4 +527,15 @@ def postgres_web(
         verifier=verifier,
         shadow_mode=shadow_mode,
         caido_gateway=caido_gateway,
+        database_pool=pool,
+    )
+    return replace(
+        core,
+        backup=BackupService(
+            uow_factory,
+            PostgresBackupStore(dsn),
+            artifact_store,
+            clock,
+            vault=vault,
+        ),
     )

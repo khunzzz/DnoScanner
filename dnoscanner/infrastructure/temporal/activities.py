@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from uuid import uuid4
 
@@ -114,7 +115,18 @@ class CoreActivities:
             action.engagement_id,
             correlation_id=correlation_id,
         )
-        return await self._executor.execute(action.action, attempt, context)
+
+        async def heartbeat() -> None:
+            while True:
+                activity.heartbeat({"action_id": str(action.action.id), "attempt": attempt})
+                await asyncio.sleep(5)
+
+        heartbeat_task = asyncio.create_task(heartbeat())
+        try:
+            return await self._executor.execute(action.action, attempt, context)
+        finally:
+            heartbeat_task.cancel()
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
 
     @activity.defn
     async def complete_action(

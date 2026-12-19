@@ -12,6 +12,7 @@ from dnoscanner.contracts.context import (
     ObservationView,
 )
 from dnoscanner.domain.common import Fingerprint, canonical_json
+from dnoscanner.domain.errors import InvariantViolation
 from dnoscanner.domain.ids import EvidenceId, ObservationId
 from dnoscanner.ports.agents import PlanningContext
 
@@ -21,6 +22,11 @@ class CompactionResult(BaseModel):
 
     context: PlanningContext
     metrics: ContextOptimization
+    baseline: PlanningContext
+
+
+class CompactionQualityError(InvariantViolation):
+    pass
 
 
 class ContextCompactor:
@@ -37,7 +43,9 @@ class ContextCompactor:
             baseline_slices=context.artifact_slices,
             duration_ns=time.perf_counter_ns() - started,
         )
-        return CompactionResult(context=compacted, metrics=metrics)
+        result = CompactionResult(context=compacted, metrics=metrics, baseline=context)
+        validate_compaction(result)
+        return result
 
     @staticmethod
     def compact_observations(observations: tuple[ObservationView, ...]) -> tuple[ObservationView, ...]:
@@ -140,6 +148,24 @@ class ContextCompactor:
         )
 
 
+def validate_compaction(result: CompactionResult) -> None:
+    metrics = result.metrics
+    if any(
+        value != 1.0
+        for value in (
+            metrics.observation_reference_recall,
+            metrics.evidence_reference_recall,
+            metrics.artifact_content_recall,
+        )
+    ):
+        raise CompactionQualityError("Compaction lost observation, evidence, or artifact references")
+    before = {item.name: item.content_json for item in result.baseline.sections}
+    after = {item.name: item.content_json for item in result.context.sections}
+    for name, content in before.items():
+        if name not in {"observations", "artifact_slices"} and after.get(name) != content:
+            raise CompactionQualityError(f"Compaction changed mandatory section: {name}")
+
+
 def _prompt(sections: tuple[ContextSection, ...]) -> str:
     return "\n\n".join(f"## {section.name}\n{section.content_json}" for section in sections)
 
@@ -149,11 +175,7 @@ def _unique[T](values: tuple[T, ...]) -> tuple[T, ...]:
 
 
 def _observation_ids(observations: tuple[ObservationView, ...]) -> set[ObservationId]:
-    return {
-        observation_id
-        for item in observations
-        for observation_id in (item.source_observation_ids or (item.id,))
-    }
+    return {observation_id for item in observations for observation_id in (item.source_observation_ids or (item.id,))}
 
 
 def _evidence_ids(

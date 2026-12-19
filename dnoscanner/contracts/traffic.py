@@ -112,6 +112,24 @@ class ReplayMode(StrEnum):
     NEGATIVE_CONTROL = "negative_control"
 
 
+class ConnectionKind(StrEnum):
+    DIRECT = "direct"
+    PROXY = "proxy"
+
+
+class EndpointEvidence(TrafficModel):
+    host: str
+    port: int = Field(ge=1, le=65535)
+    family: int | None = None
+
+
+class ConnectionProvenance(TrafficModel):
+    resolved: EndpointEvidence
+    connected: EndpointEvidence
+    kind: ConnectionKind
+    transformations: tuple[str, ...] = ()
+
+
 class TrafficExchange(TrafficModel):
     id: TrafficExchangeId
     engagement_id: EngagementId
@@ -133,6 +151,7 @@ class TrafficExchange(TrafficModel):
     redirect_in_scope: bool | None = None
     recorded_at: datetime
     proxy_chain: tuple[str, ...] = ()
+    connection: ConnectionProvenance | None = None
 
     @model_validator(mode="after")
     def validate_exchange(self) -> TrafficExchange:

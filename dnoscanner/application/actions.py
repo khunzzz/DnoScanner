@@ -163,7 +163,11 @@ class ActionService:
             else:
                 execution = execution.approve(now)
 
-            await uow.actions.add(workspace_id, action)
+            existing_action = await uow.actions.get(workspace_id, action.id)
+            if existing_action is None:
+                await uow.actions.add(workspace_id, action)
+            elif existing_action != action:
+                raise InvalidTransition("Action ID is already bound to another payload")
             await uow.executions.add(workspace_id, execution)
             if approval is not None:
                 await uow.approvals.add(workspace_id, approval)

@@ -12,14 +12,17 @@ from dnoscanner.infrastructure.artifacts.local import LocalArtifactStore
 from dnoscanner.infrastructure.sandbox.docker import DockerSandboxProvider
 from dnoscanner.infrastructure.secrets.memory import InMemorySecretVault
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.docker]
 PYTHON_IMAGE = "python:3.12-bookworm@sha256:4209fae09a3e20afd863e528bfddc235da5fd5977983e1996cd54cc9a72e6267"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("backend", "runtime"),
-    [(SandboxBackend.DOCKER, "runc"), (SandboxBackend.GVISOR, "runsc")],
+    [
+        (SandboxBackend.DOCKER, "runc"),
+        pytest.param(SandboxBackend.GVISOR, "runsc", marks=pytest.mark.gvisor),
+    ],
 )
 async def test_hardened_sandbox_executes_with_artifacts_and_secrets(
     backend: SandboxBackend,
@@ -107,7 +110,9 @@ async def test_sandbox_rejects_network_without_egress_profile(now: datetime) -> 
 
 @pytest.mark.asyncio
 async def test_scoped_egress_allows_only_policy_target_and_pins_connection(now: datetime, tmp_path: Path) -> None:
+    import asyncio
     import json
+    import shutil
     import subprocess
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -132,10 +137,17 @@ async def test_scoped_egress_allows_only_policy_target_and_pins_connection(now: 
         def log_message(self, format: str, *args: object) -> None:
             return
 
-    gateway = subprocess.check_output(
-        ["docker", "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"],
+    docker = shutil.which("docker")
+    if docker is None:
+        pytest.fail("Docker executable is required")
+    gateway_process = await asyncio.to_thread(
+        subprocess.run,
+        [docker, "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"],
+        capture_output=True,
         text=True,
-    ).strip()
+        check=True,
+    )
+    gateway = gateway_process.stdout.strip()
     server = ThreadingHTTPServer((gateway, 0), TargetHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -193,10 +205,18 @@ async def test_scoped_egress_allows_only_policy_target_and_pins_connection(now: 
         server.shutdown()
         thread.join()
         server.server_close()
-        subprocess.run(
-            ["docker", "rm", "-f", f"dnoscanner-{task.id}", f"dnoscanner-egress-{task.id}"], capture_output=True
+        await asyncio.to_thread(
+            subprocess.run,
+            [docker, "rm", "-f", f"dnoscanner-{task.id}", f"dnoscanner-egress-{task.id}"],
+            capture_output=True,
+            check=False,
         )
-        subprocess.run(["docker", "network", "rm", f"dnoscanner-task-{task.id}"], capture_output=True)
+        await asyncio.to_thread(
+            subprocess.run,
+            [docker, "network", "rm", f"dnoscanner-task-{task.id}"],
+            capture_output=True,
+            check=False,
+        )
 
 
 @pytest.mark.asyncio
@@ -226,3 +246,47 @@ async def test_persistent_memory_survives_task_containers(now: datetime, tmp_pat
     assert first.status == SandboxStatus.SUCCEEDED
     assert second.status == SandboxStatus.SUCCEEDED
     assert second.stdout.strip() == b"persistent"
+
+
+@pytest.mark.asyncio
+async def test_docker_cancellation_stops_process_and_propagates(now: datetime, tmp_path: Path) -> None:
+    import asyncio
+
+    provider = DockerSandboxProvider(
+        tmp_path / "tasks",
+        LocalArtifactStore(tmp_path / "artifacts"),
+        InMemorySecretVault(),
+    )
+    task = TaskSpec(
+        id=TaskId(new_id()),
+        engagement_id=EngagementId(new_id()),
+        backend=SandboxBackend.DOCKER,
+        image_digest=PYTHON_IMAGE,
+        command=("python", "-c", "import time; time.sleep(60)"),
+        timeout_seconds=120,
+        created_at=now,
+    )
+    container = f"dnoscanner-{task.id}"
+    operation = asyncio.create_task(provider.run(task))
+    try:
+        for _ in range(100):
+            inspect = await provider._execute(
+                "docker", "container", "inspect", "--format", "{{.State.Running}}", container
+            )
+            if inspect[0] == 0 and inspect[1].strip() == b"true":
+                break
+            await asyncio.sleep(0.1)
+        else:
+            operation.cancel()
+            await operation
+            pytest.fail("Sandbox container did not start")
+
+        operation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await operation
+
+        stopped = await provider._execute("docker", "container", "inspect", "--format", "{{.State.Running}}", container)
+        assert stopped[0] == 0
+        assert stopped[1].strip() == b"false"
+    finally:
+        await provider._execute("docker", "rm", "-f", container)

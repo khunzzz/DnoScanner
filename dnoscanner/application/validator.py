@@ -23,9 +23,11 @@ class FindingValidator:
     ) -> ValidationReport:
         issues: list[ValidationIssue] = []
         roles = {use.role for use in finding.evidence}
-        for required_role in profile.required_roles:
-            if required_role not in roles:
-                issues.append(ValidationIssue("missing_evidence_role", f"Missing {required_role.value} evidence"))
+        issues.extend(
+            ValidationIssue("missing_evidence_role", f"Missing {required_role.value} evidence")
+            for required_role in profile.required_roles
+            if required_role not in roles
+        )
         verification_count = sum(use.role == EvidenceRole.VERIFICATION for use in finding.evidence)
         if verification_count < profile.minimum_verifications:
             issues.append(

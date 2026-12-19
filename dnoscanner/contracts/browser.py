@@ -5,7 +5,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from dnoscanner.domain.engagement import Scope
-from dnoscanner.domain.ids import EngagementId, EvidenceId, ObservationId
+from dnoscanner.domain.ids import EngagementId, EvidenceId, ObservationId, WorkspaceId
 
 
 class BrowserModel(BaseModel):
@@ -13,6 +13,7 @@ class BrowserModel(BaseModel):
 
 
 class BrowserCaptureRequest(BrowserModel):
+    workspace_id: WorkspaceId
     engagement_id: EngagementId
     url: str
     role: str

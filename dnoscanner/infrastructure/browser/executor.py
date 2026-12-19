@@ -77,10 +77,13 @@ class PlaywrightBrowserExecutor:
                     correlation_id=context.correlation_id,
                 )
                 storage_state = await self._storage_state(session)
-                for reference in session.all_secret_refs:
-                    secrets.append(await self._vault.material(reference, capability="browser.use"))
+                secrets = [
+                    await self._vault.material(reference, capability="browser.use")
+                    for reference in session.all_secret_refs
+                ]
             capture = await self._engine.capture(
                 BrowserCaptureRequest(
+                    workspace_id=context.workspace_id,
                     engagement_id=action.engagement_id,
                     url=f"{origin.key}{path}",
                     role=role,

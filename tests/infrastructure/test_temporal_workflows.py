@@ -6,17 +6,14 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from temporalio import activity
 from temporalio.contrib.pydantic import pydantic_data_converter
-from temporalio.service import RPCError
 from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Worker
+from temporalio.worker import Replayer, Worker
 
 from dnoscanner.application.actions import ActionService
 from dnoscanner.contracts.workflows import (
     CommandReceipt,
     IntentWorkflowInput,
-    IntentWorkflowStatus,
 )
 from dnoscanner.domain.budget import Usage
 from dnoscanner.domain.engagement import Engagement, Goal, Origin, Scope, Workspace
@@ -27,8 +24,9 @@ from dnoscanner.infrastructure.persistence.memory import InMemoryState, InMemory
 from dnoscanner.infrastructure.temporal.activities import CoreActivities
 from dnoscanner.infrastructure.temporal.workflows import IntentWorkflow
 from dnoscanner.ports.execution import ExecutorOutcome, ExecutorResult
+from tests.temporal_support import wait_for_approval
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.temporal]
 
 
 class FixedClock:
@@ -64,9 +62,7 @@ class BlockingExecutor:
     async def execute(self, action: Action, attempt: int, context=None) -> ExecutorResult:
         self.calls += 1
         self.started.set()
-        while True:
-            activity.heartbeat()
-            await asyncio.sleep(0.1)
+        await asyncio.Event().wait()
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
@@ -145,18 +141,6 @@ def activity_handlers(activities: CoreActivities):
     ]
 
 
-async def wait_for_approval(handle) -> IntentWorkflowStatus:
-    for _ in range(200):
-        try:
-            status = await handle.query(IntentWorkflow.status)
-        except RPCError:
-            status = IntentWorkflowStatus()
-        if status.approval_id is not None:
-            return status
-        await asyncio.sleep(0.01)
-    raise AssertionError("Approval was not requested")
-
-
 @pytest.mark.asyncio(loop_scope="module")
 async def test_temporal_approval_and_success(
     temporal_environment: WorkflowEnvironment, scope: Scope, now: datetime
@@ -181,6 +165,13 @@ async def test_temporal_approval_and_success(
         receipt = await handle.execute_update(IntentWorkflow.approve, "operator", result_type=CommandReceipt)
         assert receipt.state.value == "applied"
         result = await handle.result()
+        history = await handle.fetch_history()
+        replayer = Replayer(
+            workflows=[IntentWorkflow],
+            data_converter=pydantic_data_converter,
+        )
+        replay = await replayer.replay_workflow(history)
+        assert not replay.replay_failure
 
     assert result.state == ExecutionState.SUCCEEDED
     assert executor.calls == 1

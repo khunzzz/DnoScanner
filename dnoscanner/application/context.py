@@ -29,7 +29,7 @@ from dnoscanner.domain.hypothesis import Hypothesis, NegativeResult
 from dnoscanner.domain.ids import EvidenceId
 from dnoscanner.domain.planning import PlanningState
 from dnoscanner.ports.agents import PlanningContext
-from dnoscanner.ports.artifacts import ArtifactStore
+from dnoscanner.ports.artifacts import ArtifactStore, RangedArtifactStore
 
 
 class CompiledContext(BaseModel):
@@ -69,6 +69,7 @@ class ContextCompiler:
         pivot_reasons: tuple[str, ...],
         token_budget: int = 20_000,
         include_brief: bool = True,
+        signal_state: dict[str, object] | None = None,
     ) -> CompiledContext:
         recent_observations: tuple[Observation, ...] = tuple(
             sorted(
@@ -116,14 +117,26 @@ class ContextCompiler:
         latest_brief = max(briefs, key=lambda item: item.updated_at) if briefs else None
         research_queue = latest_brief.research_queue if latest_brief is not None else ()
         state_hash = Fingerprint.create(
-            "planning.state.v2",
+            "planning.state.v3",
             canonical_json(
                 {
+                    "engagement": {
+                        "id": str(engagement.id),
+                        "version": engagement.version,
+                        "state": engagement.state.value,
+                        "goals": [asdict(goal) for goal in engagement.goals],
+                    },
                     "evidence_hash": evidence_hash.value,
                     "hypotheses": [asdict(hypothesis) for hypothesis in hypotheses],
                     "intents": [asdict(intent) for intent in intents],
                     "budget": asdict(budget) if budget is not None else None,
                     "brief": asdict(latest_brief) if include_brief and latest_brief is not None else None,
+                    "negative_history": [asdict(item) for item in negative_history],
+                    "pivot_reasons": list(pivot_reasons),
+                    "signals": signal_state,
+                    "compiler_version": "context-v3",
+                    "prompt_version": "planner-v1",
+                    "token_budget": token_budget,
                 }
             ),
         )
@@ -200,7 +213,10 @@ class ContextCompiler:
                 continue
             if self._artifacts is None:
                 raise InvariantViolation("Artifact store is required for evidence slices")
-            payload = await self._artifacts.get(evidence.artifact)
+            if isinstance(self._artifacts, RangedArtifactStore):
+                payload = await self._artifacts.read_range(evidence.artifact, offset=0, limit=self._slice_bytes + 1)
+            else:
+                payload = await self._artifacts.get(evidence.artifact)
             text = payload[: self._slice_bytes].decode("utf-8", errors="ignore")
             slices.append(
                 ArtifactSlice(

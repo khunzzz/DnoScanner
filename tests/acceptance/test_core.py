@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-import psycopg
 import pytest
 import pytest_asyncio
 from temporalio.contrib.pydantic import pydantic_data_converter
@@ -35,13 +33,9 @@ from dnoscanner.infrastructure.temporal.workflows import IntentWorkflow
 from dnoscanner.ports.agents import PlannerProposal, PlanningContext
 from dnoscanner.ports.execution import ExecutorOutcome, ExecutorResult
 from dnoscanner.ports.verifiers import Verdict, VerificationContext, VerifierProposal
-from tests.infrastructure.test_temporal_workflows import wait_for_approval
+from tests.temporal_support import wait_for_approval
 
-pytestmark = pytest.mark.integration
-DSN = os.getenv(
-    "DNOSCANNER_TEST_DATABASE_DSN",
-    "postgresql://dnoscanner:dnoscanner@127.0.0.1:55433/dnoscanner",
-)
+pytestmark = [pytest.mark.integration, pytest.mark.postgres, pytest.mark.temporal]
 
 
 class FixedClock:
@@ -90,17 +84,9 @@ class CollectPublisher:
         self.events.append(event)
 
 
-@pytest.fixture(scope="module", autouse=True)
-def migrated_schema() -> None:
-    asyncio.run(PostgresMigrator(DSN).apply())
-
-    async def clean() -> None:
-        async with await psycopg.AsyncConnection.connect(DSN) as connection:
-            await connection.execute(
-                "TRUNCATE request_gates, request_gate_totals, outbox, inbox, domain_events, domain_aggregates, domain_graphs RESTART IDENTITY CASCADE"
-            )
-
-    asyncio.run(clean())
+@pytest.fixture(autouse=True)
+def migrated_schema(test_database_dsn: str) -> None:
+    asyncio.run(PostgresMigrator(test_database_dsn).apply())
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
@@ -119,10 +105,11 @@ async def test_core_acceptance(
     scope: Scope,
     now: datetime,
     tmp_path: Path,
+    test_database_dsn: str,
 ) -> None:
     agent = QueueAgent()
     executor = SuccessfulExecutor()
-    core = postgres_core(DSN, tmp_path, FixedClock(now), executor, agent, ConfirmingVerifier())
+    core = postgres_core(test_database_dsn, tmp_path, FixedClock(now), executor, agent, ConfirmingVerifier())
     secret = "raw-secret-that-must-not-leak"
 
     workspace = await core.engagements.create_workspace("client", actor="operator", correlation_id=uuid4())
@@ -202,7 +189,7 @@ async def test_core_acceptance(
             correlation_id=uuid4(),
         )
 
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         accepted_intent = await uow.intents.get(workspace.id, planning_result.accepted_intent_ids[0])
         planning = await uow.planning.list(workspace.id, engagement.id)
         assert accepted_intent is not None and len(planning) == 1
@@ -249,7 +236,7 @@ async def test_core_acceptance(
             engagement.id,
             WebCoverageCell(asset_id, "/orders/1", "POST", "user_b", "authorization"),
         )
-        async with PostgresUnitOfWork(DSN) as uow:
+        async with PostgresUnitOfWork(test_database_dsn) as uow:
             await uow.coverage.add(workspace.id, coverage)
             await uow.commit()
 
@@ -348,7 +335,7 @@ async def test_core_acceptance(
         verified = await verification_handle.result()
         assert verified.finding.verification == VerificationState.CONFIRMED
 
-        async with PostgresUnitOfWork(DSN) as uow:
+        async with PostgresUnitOfWork(test_database_dsn) as uow:
             current_intent = await uow.intents.get(workspace.id, accepted_intent.id)
             current_planning = await uow.planning.get(workspace.id, planning[0].id)
             assert current_intent is not None and current_planning is not None
@@ -371,13 +358,13 @@ async def test_core_acceptance(
     assert completed.decision.status == CompletionStatus.COMPLETED
 
     publisher = CollectPublisher()
-    relay = PostgresOutboxRelay(DSN, publisher)
+    relay = PostgresOutboxRelay(test_database_dsn, publisher)
     while await relay.run_once(batch_size=100):
         pass
     assert await relay.run_once(batch_size=100) == 0
     assert len({event.event_id for event in publisher.events}) == len(publisher.events)
 
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         events = await uow.events.list(workspace.id)
         assert await uow.engagements.get(WorkspaceId(new_id()), engagement.id) is None
         await uow.commit()

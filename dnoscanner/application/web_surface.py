@@ -129,27 +129,14 @@ class WebSurfaceService:
         report_evidence_id = EvidenceId(deterministic_id("dnoscanner.web.report.v1", str(import_id)))
         analysis = self._analyzer.analyze(payload)
         map_payload = source_map if source_map is not None else self._source_maps.inline(payload)
-        reconstructed: list[ReconstructedSource] = []
-        if map_payload is not None:
-            document = self._source_maps.parse(map_payload)
-            for index, source in enumerate(document.sources):
-                if source.content is None:
-                    continue
-                content = source.content.encode("utf-8")
-                source_analysis = self._analyzer.analyze(content)
-                analysis = self._merge_analysis(analysis, source_analysis)
-                artifact = await self._artifacts.put(
-                    engagement_id,
-                    content,
-                    "text/javascript",
-                    role,
-                    acl=("sensitive", role),
-                    artifact_id=ArtifactId(
-                        deterministic_id("dnoscanner.web.source.artifact.v1", (str(import_id), index))
-                    ),
-                    created_at=now,
-                )
-                reconstructed.append(ReconstructedSource(name=source.name, artifact=artifact))
+        analysis, reconstructed = await self._reconstruct_sources(
+            engagement_id,
+            import_id,
+            map_payload,
+            analysis,
+            role,
+            now,
+        )
 
         secret_metadata = await self._vault_candidates(engagement_id, import_id, analysis.secret_candidates)
         templates, out_of_scope = await self._templates(
@@ -279,6 +266,36 @@ class WebSurfaceService:
                 raise
             return duplicate.model_copy(update={"duplicate": True})
         return result
+
+    async def _reconstruct_sources(
+        self,
+        engagement_id: EngagementId,
+        import_id: ImportId,
+        map_payload: bytes | None,
+        analysis: JavaScriptAnalysis,
+        role: str,
+        now: datetime,
+    ) -> tuple[JavaScriptAnalysis, list[ReconstructedSource]]:
+        reconstructed: list[ReconstructedSource] = []
+        if map_payload is None:
+            return analysis, reconstructed
+        document = self._source_maps.parse(map_payload)
+        for index, source in enumerate(document.sources):
+            if source.content is None:
+                continue
+            content = source.content.encode("utf-8")
+            analysis = self._merge_analysis(analysis, self._analyzer.analyze(content))
+            artifact = await self._artifacts.put(
+                engagement_id,
+                content,
+                "text/javascript",
+                role,
+                acl=("sensitive", role),
+                artifact_id=ArtifactId(deterministic_id("dnoscanner.web.source.artifact.v1", (str(import_id), index))),
+                created_at=now,
+            )
+            reconstructed.append(ReconstructedSource(name=source.name, artifact=artifact))
+        return analysis, reconstructed
 
     async def _templates(
         self,

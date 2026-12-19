@@ -161,11 +161,14 @@ class DockerSandboxProvider:
                 output_truncated=stdout_truncated or stderr_truncated,
                 network_requests=network_requests,
             )
-        except BaseException:
+        except BaseException as exc:
             for reader in locals().get("readers", []):
                 reader.cancel()
             if process is not None and process.returncode is None:
                 await self._execute(self._executable, "kill", container)
+                await process.wait()
+            if not isinstance(exc, Exception):
+                raise
             return SandboxResult(
                 status=SandboxStatus.UNKNOWN,
                 receipt=container,
@@ -238,7 +241,7 @@ class DockerSandboxProvider:
             "--pids-limit",
             str(task.resources.pids),
             "--tmpfs",
-            f"/tmp:rw,noexec,nosuid,size={min(64, task.resources.storage_mb)}m",
+            f"/tmp:rw,noexec,nosuid,size={min(64, task.resources.storage_mb)}m",  # noqa: S108
             "--mount",
             f"type=bind,source={inputs},target=/work/inputs,readonly=true",
             "--mount",

@@ -11,6 +11,7 @@ from uuid import UUID
 
 from dnoscanner.application.errors import AggregateAlreadyExists, AggregateNotFound
 from dnoscanner.application.evidence import EvidenceService
+from dnoscanner.application.har_projection import project_har_entry
 from dnoscanner.application.observations import ObservationService
 from dnoscanner.application.unit_of_work import UnitOfWork
 from dnoscanner.contracts.events import EventEnvelope
@@ -29,19 +30,16 @@ from dnoscanner.domain.common import Fingerprint, canonical_json, deterministic_
 from dnoscanner.domain.coverage import CoverageRecord, CoverageState, WebCoverageCell
 from dnoscanner.domain.engagement import Engagement, Origin
 from dnoscanner.domain.errors import InvariantViolation
-from dnoscanner.domain.evidence import ArtifactRef, EvidenceRole
+from dnoscanner.domain.evidence import ArtifactRef, Evidence, EvidenceRole
 from dnoscanner.domain.execution import Observation
-from dnoscanner.domain.graphs import GraphDelta, GraphEdge, GraphNode, Provenance, ProvenanceStatus
+from dnoscanner.domain.graphs import GraphDelta
 from dnoscanner.domain.ids import (
     ArtifactId,
     AssetId,
     CoverageId,
     EngagementId,
     EvidenceId,
-    GraphEdgeId,
-    GraphNodeId,
     ImportId,
-    ObservationId,
     RequestTemplateId,
     SessionId,
     WorkspaceId,
@@ -154,13 +152,7 @@ class HarImportService:
         source_hash = Fingerprint.for_bytes(payload)
         duplicate = await self._find_receipt(workspace_id, engagement_id, source_hash)
         if duplicate is not None:
-            return HarImportResult(
-                receipt=duplicate,
-                entries=len(duplicate.observation_ids),
-                imported_entries=len(duplicate.request_template_ids),
-                out_of_scope_entries=len(duplicate.observation_ids) - len(duplicate.request_template_ids),
-                duplicate=True,
-            )
+            return self._duplicate_result(duplicate)
         document = self._parser.parse(payload)
         now = self._clock.now()
         engagement = await self._get_engagement(workspace_id, engagement_id)
@@ -240,85 +232,111 @@ class HarImportService:
             created_at=now,
         )
         try:
-            async with self._uow_factory() as uow:
-                existing = await uow.imports.get_by_source(workspace_id, engagement_id, source_hash)
-                if existing is not None:
-                    return HarImportResult(
-                        receipt=existing,
-                        entries=len(existing.observation_ids),
-                        imported_entries=len(existing.request_template_ids),
-                        out_of_scope_entries=len(existing.observation_ids) - len(existing.request_template_ids),
-                        duplicate=True,
-                    )
-                current = await uow.engagements.get(workspace_id, engagement_id)
-                if current is None:
-                    raise AggregateNotFound("engagement", engagement_id)
-                await self._evidence.persist(uow, workspace_id, raw, actor=actor, correlation_id=correlation_id)
-                await self._evidence.persist(
-                    uow, workspace_id, redacted_evidence, actor=actor, correlation_id=correlation_id
-                )
-                for artifact in body_artifacts:
-                    if await uow.artifacts.get(workspace_id, artifact.id) is None:
-                        await uow.artifacts.add(workspace_id, artifact)
-                for item in entries:
-                    if (
-                        item.template is not None
-                        and await uow.request_templates.get(workspace_id, item.template.id) is None
-                    ):
-                        await uow.request_templates.add(workspace_id, item.template)
-                    if item.in_scope and item.template is not None:
-                        await self._ensure_coverage(uow, workspace_id, item)
-                    await self._observations.record_in_transaction(
-                        uow,
-                        workspace_id,
-                        item.observation,
-                        anchor_asset_id=item.asset_id,
-                        asset_delta=item.delta,
-                        actor=actor,
-                        correlation_id=correlation_id,
-                    )
-                await self._persist_sessions(
-                    uow, workspace_id, engagement_id, role, entries, now, actor, correlation_id
-                )
-                await uow.imports.add(workspace_id, receipt)
-                await uow.events.append(
-                    workspace_id,
-                    EventEnvelope.create(
-                        event_type="har.imported",
-                        schema_version=1,
-                        occurred_at=now,
-                        workspace_id=workspace_id,
-                        engagement_id=engagement_id,
-                        aggregate_type="har_import",
-                        aggregate_id=receipt.id,
-                        aggregate_version=1,
-                        actor=actor,
-                        correlation_id=correlation_id,
-                        payload={
-                            "entries": len(entries),
-                            "request_templates": len(receipt.request_template_ids),
-                            "source_hash": source_hash.value,
-                        },
-                    ),
-                )
-                await uow.commit()
+            return await self._persist_import(
+                workspace_id,
+                engagement,
+                raw,
+                redacted_evidence,
+                receipt,
+                entries,
+                body_artifacts,
+                role,
+                actor,
+                correlation_id,
+            )
         except AggregateAlreadyExists:
             existing = await self._find_receipt(workspace_id, engagement_id, source_hash)
             if existing is None:
                 raise
-            return HarImportResult(
-                receipt=existing,
-                entries=len(existing.observation_ids),
-                imported_entries=len(existing.request_template_ids),
-                out_of_scope_entries=len(existing.observation_ids) - len(existing.request_template_ids),
-                duplicate=True,
+            return self._duplicate_result(existing)
+
+    async def _persist_import(
+        self,
+        workspace_id: WorkspaceId,
+        engagement: Engagement,
+        raw: Evidence,
+        redacted_evidence: Evidence,
+        receipt: HarImportReceipt,
+        entries: list[_EntryImport],
+        body_artifacts: list[ArtifactRef],
+        role: str,
+        actor: str,
+        correlation_id: UUID,
+    ) -> HarImportResult:
+        engagement_id = engagement.id
+        source_hash = receipt.source_hash
+        async with self._uow_factory() as uow:
+            existing = await uow.imports.get_by_source(workspace_id, engagement_id, source_hash)
+            if existing is not None:
+                return self._duplicate_result(existing)
+            current = await uow.engagements.get(workspace_id, engagement_id)
+            if current is None:
+                raise AggregateNotFound("engagement", engagement_id)
+            await self._evidence.persist(uow, workspace_id, raw, actor=actor, correlation_id=correlation_id)
+            await self._evidence.persist(
+                uow, workspace_id, redacted_evidence, actor=actor, correlation_id=correlation_id
             )
+            for artifact in body_artifacts:
+                if await uow.artifacts.get(workspace_id, artifact.id) is None:
+                    await uow.artifacts.add(workspace_id, artifact)
+            for item in entries:
+                if (
+                    item.template is not None
+                    and await uow.request_templates.get(workspace_id, item.template.id) is None
+                ):
+                    await uow.request_templates.add(workspace_id, item.template)
+                if item.in_scope and item.template is not None:
+                    await self._ensure_coverage(uow, workspace_id, item)
+                await self._observations.record_in_transaction(
+                    uow,
+                    workspace_id,
+                    item.observation,
+                    anchor_asset_id=item.asset_id,
+                    asset_delta=item.delta,
+                    actor=actor,
+                    correlation_id=correlation_id,
+                )
+            await self._persist_sessions(
+                uow, workspace_id, engagement_id, role, entries, receipt.created_at, actor, correlation_id
+            )
+            await uow.imports.add(workspace_id, receipt)
+            await uow.events.append(
+                workspace_id,
+                EventEnvelope.create(
+                    event_type="har.imported",
+                    schema_version=1,
+                    occurred_at=receipt.created_at,
+                    workspace_id=workspace_id,
+                    engagement_id=engagement_id,
+                    aggregate_type="har_import",
+                    aggregate_id=receipt.id,
+                    aggregate_version=1,
+                    actor=actor,
+                    correlation_id=correlation_id,
+                    payload={
+                        "entries": len(entries),
+                        "request_templates": len(receipt.request_template_ids),
+                        "source_hash": source_hash.value,
+                    },
+                ),
+            )
+            await uow.commit()
         return HarImportResult(
             receipt=receipt,
             entries=len(entries),
             imported_entries=len(receipt.request_template_ids),
             out_of_scope_entries=len(entries) - len(receipt.request_template_ids),
             duplicate=False,
+        )
+
+    @staticmethod
+    def _duplicate_result(receipt: HarImportReceipt) -> HarImportResult:
+        return HarImportResult(
+            receipt=receipt,
+            entries=len(receipt.observation_ids),
+            imported_entries=len(receipt.request_template_ids),
+            out_of_scope_entries=len(receipt.observation_ids) - len(receipt.request_template_ids),
+            duplicate=True,
         )
 
     async def _import_entry(
@@ -446,107 +464,24 @@ class HarImportService:
                 source_role=role,
                 created_at=now,
             )
-        asset_id = AssetId(deterministic_id("dnoscanner.asset.v1", (str(engagement.id), origin.key)))
-        endpoint_id = GraphNodeId(deterministic_id("dnoscanner.endpoint.v1", (str(engagement.id), origin.key, path)))
-        operation_id = GraphNodeId(
-            deterministic_id("dnoscanner.operation.v1", (str(engagement.id), origin.key, path, method))
-        )
-        provenance = Provenance("import.har", ProvenanceStatus.OBSERVED, entry.startedDateTime, (evidence_id,))
-        asset = GraphNode.create(
+        projection = project_har_entry(
             engagement.id,
-            "asset",
-            f"origin:{origin.key}",
-            {"origin": origin.key, "in_scope": in_scope},
-            provenance,
-        )
-        asset = GraphNode(
-            id=GraphNodeId(asset_id),
-            engagement_id=asset.engagement_id,
-            kind=asset.kind,
-            natural_key=asset.natural_key,
-            attributes=asset.attributes,
-            provenance=asset.provenance,
-        )
-        endpoint = GraphNode.create(
-            engagement.id,
-            "endpoint",
-            f"endpoint:{origin.key}{path}",
-            {"origin": origin.key, "path": path},
-            provenance,
-        )
-        endpoint = GraphNode(
-            id=endpoint_id,
-            engagement_id=endpoint.engagement_id,
-            kind=endpoint.kind,
-            natural_key=endpoint.natural_key,
-            attributes=endpoint.attributes,
-            provenance=endpoint.provenance,
-        )
-        operation = GraphNode.create(
-            engagement.id,
-            "operation",
-            f"operation:{origin.key}{path}:{method}",
-            {
-                "origin": origin.key,
-                "path": path,
-                "method": method,
-            },
-            provenance,
-        )
-        operation = GraphNode(
-            id=operation_id,
-            engagement_id=operation.engagement_id,
-            kind=operation.kind,
-            natural_key=operation.natural_key,
-            attributes=operation.attributes,
-            provenance=operation.provenance,
-        )
-        edges: tuple[GraphEdge, ...] = (
-            GraphEdge.create(
-                engagement.id,
-                "has_endpoint",
-                asset.id,
-                endpoint.id,
-                {},
-                provenance,
-            ),
-            GraphEdge.create(engagement.id, "supports", endpoint.id, operation.id, {}, provenance),
-        )
-        edges = tuple(
-            GraphEdge(
-                id=GraphEdgeId(
-                    deterministic_id(
-                        "dnoscanner.edge.v1",
-                        (str(engagement.id), edge.kind, str(edge.from_node_id), str(edge.to_node_id)),
-                    )
-                ),
-                engagement_id=edge.engagement_id,
-                kind=edge.kind,
-                from_node_id=edge.from_node_id,
-                to_node_id=edge.to_node_id,
-                attributes=edge.attributes,
-                provenance=edge.provenance,
-            )
-            for edge in edges
-        )
-        observation_id = ObservationId(
-            deterministic_id("dnoscanner.har.observation.v1", (str(engagement.id), source_hash.value, index))
-        )
-        observation = Observation(
-            id=observation_id,
-            engagement_id=engagement.id,
-            action_id=None,
-            source="import.har",
-            observed_at=entry.startedDateTime,
-            evidence_ids=(evidence_id,),
-            summary=f"HAR {method} {path} returned {entry.response.status}; in_scope={in_scope}",
+            origin,
+            path,
+            method,
+            evidence_id,
+            entry.startedDateTime,
+            in_scope=in_scope,
+            source_hash=source_hash.value,
+            index=index,
+            status_code=entry.response.status,
         )
         return (
             _EntryImport(
                 template=template,
-                observation=observation,
-                asset_id=asset_id,
-                delta=GraphDelta(nodes=(asset, endpoint, operation), edges=edges),
+                observation=projection.observation,
+                asset_id=projection.asset_id,
+                delta=projection.delta,
                 artifact=artifact,
                 secret_refs=tuple(secret_refs),
                 in_scope=in_scope,
@@ -598,7 +533,8 @@ class HarImportService:
         refs: list[SecretRef],
     ) -> tuple[BodySpec, ArtifactRef, bytes]:
         post_data = entry.request.postData
-        assert post_data is not None
+        if post_data is None:
+            raise ValueError("HAR body is missing postData")
         if post_data.encoding == "base64":
             raw = base64.b64decode(post_data.text, validate=True)
         else:
@@ -743,7 +679,8 @@ class HarImportService:
             )
 
     async def _ensure_coverage(self, uow: UnitOfWork, workspace_id: WorkspaceId, item: _EntryImport) -> None:
-        assert item.template is not None
+        if item.template is None:
+            raise ValueError("Coverage requires an imported request template")
         cell = WebCoverageCell(
             item.asset_id, item.template.path, item.template.method, item.template.source_role, "unassessed"
         )

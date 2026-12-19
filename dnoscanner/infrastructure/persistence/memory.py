@@ -26,12 +26,20 @@ from dnoscanner.domain.hypothesis import Hypothesis
 from dnoscanner.domain.identity import TestIdentity
 from dnoscanner.domain.knowledge import KnowledgeDocument, KnowledgeSource
 from dnoscanner.domain.ledger import ExecutionRecord
+from dnoscanner.domain.lifecycle import CleanupRecord
+from dnoscanner.domain.manual import InterceptedRequest
+from dnoscanner.domain.oob import OOBInteraction
 from dnoscanner.domain.planning import PlanningState
 from dnoscanner.domain.policy import ApprovalRequest
+from dnoscanner.domain.publication import ExtensionPublication
 from dnoscanner.domain.session import Session
+from dnoscanner.domain.source import SourceSnapshot
+from dnoscanner.domain.traffic import TrafficAnnotation
 from dnoscanner.domain.verification import VerificationRun
+from dnoscanner.domain.worker import WorkerRegistration
 from dnoscanner.ports.repositories import (
     AggregateRepository,
+    ArtifactRepository,
     EventLog,
     EventRecord,
     ExecutionRepository,
@@ -91,6 +99,13 @@ class InMemoryRepository[T: RecordWithId]:
         if stored is None or stored.workspace_id != workspace_id:
             return None
         return cast(T, stored.value)
+
+    async def get_many(self, workspace_id: UUID, aggregate_ids: tuple[UUID, ...]) -> tuple[T, ...]:
+        return tuple(
+            cast(T, stored.value)
+            for aggregate_id in aggregate_ids
+            if (stored := self._records.get(aggregate_id)) is not None and stored.workspace_id == workspace_id
+        )
 
     async def add(self, workspace_id: UUID, aggregate: T) -> None:
         aggregate_id = aggregate.id
@@ -166,6 +181,18 @@ class InMemoryImportRepository(InMemoryRepository[HarImportReceipt]):
             ):
                 return receipt
         return None
+
+
+class InMemoryArtifactRepository(InMemoryRepository[ArtifactRef]):
+    def __init__(self, state: InMemoryState) -> None:
+        super().__init__(state, "artifact", False)
+
+    async def list_by_hash(self, content_hash: Fingerprint) -> tuple[ArtifactRef, ...]:
+        return tuple(
+            cast(ArtifactRef, stored.value)
+            for stored in self._records.values()
+            if cast(ArtifactRef, stored.value).sha256 == content_hash
+        )
 
 
 class InMemoryRequestTemplateRepository(InMemoryRepository[RequestTemplate]):
@@ -293,13 +320,20 @@ class InMemoryUnitOfWork:
     planning: AggregateRepository[PlanningState]
     actions: RecordRepository[Action]
     observations: AggregateRepository[Observation]
-    artifacts: RecordRepository[ArtifactRef]
+    artifacts: ArtifactRepository
     evidence: AggregateRepository[Evidence]
+    cleanups: AggregateRepository[CleanupRecord]
+    intercepts: AggregateRepository[InterceptedRequest]
     request_templates: RequestTemplateRepository
     traffic: TrafficRepository
+    traffic_annotations: AggregateRepository[TrafficAnnotation]
     imports: ImportRepository
     web_imports: AggregateRepository[WebImportReceipt]
     graphs: GraphRepository
+    publications: AggregateRepository[ExtensionPublication]
+    source_snapshots: AggregateRepository[SourceSnapshot]
+    oob_interactions: AggregateRepository[OOBInteraction]
+    workers: AggregateRepository[WorkerRegistration]
     events: EventLog
 
     def __init__(self, state: InMemoryState) -> None:
@@ -326,13 +360,20 @@ class InMemoryUnitOfWork:
         self.planning = InMemoryRepository[PlanningState](state, "planning", True)
         self.actions = InMemoryRepository[Action](state, "action", False)
         self.observations = InMemoryRepository[Observation](state, "observation", False)
-        self.artifacts = InMemoryRepository[ArtifactRef](state, "artifact", False)
+        self.artifacts: ArtifactRepository = InMemoryArtifactRepository(state)
         self.evidence = InMemoryRepository[Evidence](state, "evidence", False)
+        self.cleanups = InMemoryRepository[CleanupRecord](state, "cleanup", True)
+        self.intercepts = InMemoryRepository[InterceptedRequest](state, "intercept", True)
         self.request_templates = InMemoryRequestTemplateRepository(state)
         self.traffic = InMemoryTrafficRepository(state)
+        self.traffic_annotations = InMemoryRepository[TrafficAnnotation](state, "traffic_annotation", False)
         self.imports = InMemoryImportRepository(state)
         self.web_imports = InMemoryRepository[WebImportReceipt](state, "web_import", False)
         self.graphs = InMemoryGraphRepository(state)
+        self.publications = InMemoryRepository[ExtensionPublication](state, "extension_publication", True)
+        self.source_snapshots = InMemoryRepository[SourceSnapshot](state, "source_snapshot", True)
+        self.oob_interactions = InMemoryRepository[OOBInteraction](state, "oob_interaction", True)
+        self.workers = InMemoryRepository[WorkerRegistration](state, "worker", True)
         self.events = InMemoryEventLog(state)
 
     async def __aenter__(self) -> InMemoryUnitOfWork:
@@ -390,11 +431,18 @@ class InMemoryUnitOfWork:
         self.planning = InMemoryRepository[PlanningState](self._state, "planning", True)
         self.actions = InMemoryRepository[Action](self._state, "action", False)
         self.observations = InMemoryRepository[Observation](self._state, "observation", False)
-        self.artifacts = InMemoryRepository[ArtifactRef](self._state, "artifact", False)
+        self.artifacts = InMemoryArtifactRepository(self._state)
         self.evidence = InMemoryRepository[Evidence](self._state, "evidence", False)
+        self.cleanups = InMemoryRepository[CleanupRecord](self._state, "cleanup", True)
+        self.intercepts = InMemoryRepository[InterceptedRequest](self._state, "intercept", True)
         self.request_templates = InMemoryRequestTemplateRepository(self._state)
         self.traffic = InMemoryTrafficRepository(self._state)
+        self.traffic_annotations = InMemoryRepository[TrafficAnnotation](self._state, "traffic_annotation", False)
         self.imports = InMemoryImportRepository(self._state)
         self.web_imports = InMemoryRepository[WebImportReceipt](self._state, "web_import", False)
         self.graphs = InMemoryGraphRepository(self._state)
+        self.publications = InMemoryRepository[ExtensionPublication](self._state, "extension_publication", True)
+        self.source_snapshots = InMemoryRepository[SourceSnapshot](self._state, "source_snapshot", True)
+        self.oob_interactions = InMemoryRepository[OOBInteraction](self._state, "oob_interaction", True)
+        self.workers = InMemoryRepository[WorkerRegistration](self._state, "worker", True)
         self.events = InMemoryEventLog(self._state)

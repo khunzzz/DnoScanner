@@ -92,3 +92,12 @@ class EventEnvelope(BaseModel):
 
     def to_canonical_bytes(self) -> bytes:
         return canonical_json(self.model_dump(mode="json")).encode("utf-8")
+
+
+class DeadLetter(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    event: EventEnvelope
+    attempts: int = Field(ge=0)
+    dead_lettered_at: datetime
+    last_error: str

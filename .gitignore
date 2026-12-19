@@ -11,6 +11,9 @@ build/
 dist/
 .coverage
 htmlcov/
+coverage.xml
+benchmark.json
+.benchmarks/
 runs/
 artex/
 .env

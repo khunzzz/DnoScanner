@@ -5,10 +5,13 @@ from datetime import timedelta
 from uuid import UUID, uuid4
 
 import psycopg
+from psycopg_pool import AsyncConnectionPool
 
-from dnoscanner.contracts.events import EventEnvelope
+from dnoscanner.contracts.events import DeadLetter, EventEnvelope
 from dnoscanner.domain.common import utc_now
 from dnoscanner.ports.events import EventPublisher
+
+from .pool import PostgresConnectionSource
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,10 +21,17 @@ class OutboxBatch:
 
 
 class PostgresOutboxRelay:
-    def __init__(self, dsn: str, publisher: EventPublisher, *, max_attempts: int = 10) -> None:
+    def __init__(
+        self,
+        dsn: str,
+        publisher: EventPublisher,
+        *,
+        max_attempts: int = 10,
+        pool: AsyncConnectionPool | None = None,
+    ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be positive")
-        self._dsn = dsn
+        self._connections = PostgresConnectionSource(dsn, pool)
         self._publisher = publisher
         self._max_attempts = max_attempts
 
@@ -36,14 +46,14 @@ class PostgresOutboxRelay:
             except Exception as exc:
                 await self._fail(batch.token, event.event_id, type(exc).__name__)
             else:
-                await self._publish(batch.token, event.event_id)
-                published += 1
+                if await self._publish(batch.token, event.event_id):
+                    published += 1
         return published
 
     async def _claim(self, batch_size: int) -> OutboxBatch:
         token = uuid4()
         expires_at = utc_now() + timedelta(minutes=1)
-        async with await psycopg.AsyncConnection.connect(self._dsn) as connection:
+        async with self._connections.connect() as connection:
             cursor = await connection.execute(
                 """
                 SELECT e.payload
@@ -73,9 +83,9 @@ class PostgresOutboxRelay:
             )
         return OutboxBatch(token, tuple(EventEnvelope.from_json_value(row[0]) for row in rows))
 
-    async def _publish(self, token: UUID, event_id: UUID) -> None:
-        async with await psycopg.AsyncConnection.connect(self._dsn) as connection:
-            await connection.execute(
+    async def _publish(self, token: UUID, event_id: UUID) -> bool:
+        async with self._connections.connect() as connection:
+            cursor = await connection.execute(
                 """
                 UPDATE outbox
                 SET published_at = NOW(), claim_token = NULL, claim_expires_at = NULL, last_error = NULL
@@ -83,9 +93,10 @@ class PostgresOutboxRelay:
                 """,
                 (event_id, token),
             )
+            return cursor.rowcount == 1
 
     async def _fail(self, token: UUID, event_id: UUID, error: str) -> None:
-        async with await psycopg.AsyncConnection.connect(self._dsn) as connection:
+        async with self._connections.connect() as connection:
             cursor = await connection.execute(
                 "SELECT attempts FROM outbox WHERE event_id = %s AND claim_token = %s FOR UPDATE",
                 (event_id, token),
@@ -108,6 +119,49 @@ class PostgresOutboxRelay:
                 """,
                 (attempts, retry_at, attempts, self._max_attempts, error, event_id, token),
             )
+
+
+class PostgresOutboxAdmin:
+    def __init__(self, dsn: str, *, pool: AsyncConnectionPool | None = None) -> None:
+        self._connections = PostgresConnectionSource(dsn, pool)
+
+    async def list_dead_letters(self, *, limit: int = 100) -> tuple[DeadLetter, ...]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("Dead-letter limit must be between 1 and 1000")
+        async with self._connections.connect() as connection:
+            cursor = await connection.execute(
+                """
+                SELECT e.payload, o.attempts, o.dead_lettered_at, o.last_error
+                FROM outbox AS o
+                JOIN domain_events AS e ON e.event_id = o.event_id
+                WHERE o.dead_lettered_at IS NOT NULL
+                ORDER BY e.sequence LIMIT %s
+                """,
+                (limit,),
+            )
+            rows = await cursor.fetchall()
+        return tuple(
+            DeadLetter(
+                event=EventEnvelope.from_json_value(row[0]),
+                attempts=row[1],
+                dead_lettered_at=row[2],
+                last_error=row[3],
+            )
+            for row in rows
+        )
+
+    async def retry(self, event_id: UUID) -> bool:
+        async with self._connections.connect() as connection:
+            cursor = await connection.execute(
+                """
+                UPDATE outbox
+                SET available_at = NOW(), attempts = 0, dead_lettered_at = NULL,
+                    claim_token = NULL, claim_expires_at = NULL, last_error = NULL
+                WHERE event_id = %s AND dead_lettered_at IS NOT NULL AND published_at IS NULL
+                """,
+                (event_id,),
+            )
+        return cursor.rowcount == 1
 
 
 class PostgresInbox:

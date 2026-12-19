@@ -8,6 +8,7 @@ from dnoscanner.contracts.events import EventEnvelope
 from dnoscanner.contracts.traffic import HarImportReceipt, RequestTemplate, TrafficExchange
 from dnoscanner.domain.common import Fingerprint
 from dnoscanner.domain.engagement import Origin
+from dnoscanner.domain.evidence import ArtifactRef
 from dnoscanner.domain.graphs import DomainGraph, GraphKind
 from dnoscanner.domain.ledger import ExecutionRecord
 from dnoscanner.domain.session import Session
@@ -17,6 +18,8 @@ T = TypeVar("T")
 
 class AggregateRepository(Protocol[T]):
     async def get(self, workspace_id: UUID, aggregate_id: UUID) -> T | None: ...
+
+    async def get_many(self, workspace_id: UUID, aggregate_ids: tuple[UUID, ...]) -> tuple[T, ...]: ...
 
     async def add(self, workspace_id: UUID, aggregate: T) -> None: ...
 
@@ -29,6 +32,10 @@ class RecordRepository(Protocol[T]):
     async def get(self, workspace_id: UUID, record_id: UUID) -> T | None: ...
 
     async def add(self, workspace_id: UUID, record: T) -> None: ...
+
+
+class ArtifactRepository(AggregateRepository[ArtifactRef], Protocol):
+    async def list_by_hash(self, content_hash: Fingerprint) -> tuple[ArtifactRef, ...]: ...
 
 
 class SessionRepository(AggregateRepository[Session], Protocol):

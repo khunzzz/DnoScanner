@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from datetime import datetime
 from uuid import UUID, uuid4
 
@@ -20,31 +19,17 @@ from dnoscanner.domain.graphs import DomainGraph, GraphKind, GraphNode, Provenan
 from dnoscanner.domain.ids import IntentId, new_id
 from dnoscanner.domain.planning import PlanningState
 from dnoscanner.infrastructure.postgres.migrator import PostgresMigrator
-from dnoscanner.infrastructure.postgres.outbox import PostgresInbox, PostgresOutboxRelay
+from dnoscanner.infrastructure.postgres.outbox import PostgresInbox, PostgresOutboxAdmin, PostgresOutboxRelay
+from dnoscanner.infrastructure.postgres.pool import create_postgres_pool
 from dnoscanner.infrastructure.postgres.repository import PostgresUnitOfWork
 
-pytestmark = pytest.mark.integration
-DSN = os.getenv(
-    "DNOSCANNER_TEST_DATABASE_DSN",
-    "postgresql://dnoscanner:dnoscanner@127.0.0.1:55433/dnoscanner",
-)
-
-
-@pytest.fixture(scope="module", autouse=True)
-def migrated_schema() -> None:
-    asyncio.run(PostgresMigrator(DSN).apply())
-    assert asyncio.run(PostgresMigrator(DSN).apply()) == ()
+pytestmark = [pytest.mark.integration, pytest.mark.postgres]
 
 
 @pytest.fixture(autouse=True)
-def clean_schema() -> None:
-    async def clean() -> None:
-        async with await psycopg.AsyncConnection.connect(DSN) as connection:
-            await connection.execute(
-                "TRUNCATE request_gates, request_gate_totals, outbox, inbox, domain_events, domain_aggregates, domain_graphs RESTART IDENTITY CASCADE"
-            )
-
-    asyncio.run(clean())
+def migrated_schema(test_database_dsn: str) -> None:
+    asyncio.run(PostgresMigrator(test_database_dsn).apply())
+    assert asyncio.run(PostgresMigrator(test_database_dsn).apply()) == ()
 
 
 def make_event(workspace: Workspace, engagement: Engagement, now: datetime) -> EventEnvelope:
@@ -63,17 +48,19 @@ def make_event(workspace: Workspace, engagement: Engagement, now: datetime) -> E
 
 
 @pytest.mark.asyncio
-async def test_postgres_aggregate_round_trip_and_optimistic_version(scope: Scope, now: datetime) -> None:
+async def test_postgres_aggregate_round_trip_and_optimistic_version(
+    scope: Scope, now: datetime, test_database_dsn: str
+) -> None:
     workspace = Workspace.create("client")
     engagement = Engagement.create(workspace.id, "shop", scope, created_at=now)
     engagement = engagement.with_goals((Goal.create("Goal", "Proof"),), now)
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         await uow.workspaces.add(workspace.id, workspace)
         await uow.engagements.add(workspace.id, engagement)
         await uow.events.append(workspace.id, make_event(workspace, engagement, now))
         await uow.commit()
 
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         restored = await uow.engagements.get(workspace.id, engagement.id)
         assert restored == engagement
         assert await uow.engagements.get(UUID(int=0), engagement.id) is None
@@ -82,46 +69,46 @@ async def test_postgres_aggregate_round_trip_and_optimistic_version(scope: Scope
         await uow.commit()
 
     with pytest.raises(OptimisticConcurrencyError):
-        async with PostgresUnitOfWork(DSN) as uow:
+        async with PostgresUnitOfWork(test_database_dsn) as uow:
             await uow.engagements.save(workspace.id, engagement.mark_ready(now), 2)
             await uow.commit()
 
 
 @pytest.mark.asyncio
-async def test_postgres_rollback_is_atomic(scope: Scope, now: datetime) -> None:
+async def test_postgres_rollback_is_atomic(scope: Scope, now: datetime, test_database_dsn: str) -> None:
     workspace = Workspace.create("client")
     engagement = Engagement.create(workspace.id, "shop", scope, created_at=now)
 
     with pytest.raises(RuntimeError, match="failure"):
-        async with PostgresUnitOfWork(DSN) as uow:
+        async with PostgresUnitOfWork(test_database_dsn) as uow:
             await uow.engagements.add(workspace.id, engagement)
             await uow.events.append(workspace.id, make_event(workspace, engagement, now))
             raise RuntimeError("failure")
 
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         assert await uow.engagements.get(workspace.id, engagement.id) is None
         assert await uow.events.list(workspace.id) == ()
         await uow.commit()
 
 
 @pytest.mark.asyncio
-async def test_domain_events_are_append_only(scope: Scope, now: datetime) -> None:
+async def test_domain_events_are_append_only(scope: Scope, now: datetime, test_database_dsn: str) -> None:
     workspace = Workspace.create("client")
     engagement = Engagement.create(workspace.id, "shop", scope, created_at=now)
     event = make_event(workspace, engagement, now)
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         await uow.events.append(workspace.id, event)
         await uow.commit()
 
     with pytest.raises(psycopg.errors.RaiseException, match="append-only"):
-        async with await psycopg.AsyncConnection.connect(DSN) as connection:
+        async with await psycopg.AsyncConnection.connect(test_database_dsn) as connection:
             await connection.execute(
                 "UPDATE domain_events SET event_type = 'changed' WHERE event_id = %s", (event.event_id,)
             )
 
 
 @pytest.mark.asyncio
-async def test_graph_and_evidence_round_trip(now: datetime, scope: Scope) -> None:
+async def test_graph_and_evidence_round_trip(now: datetime, scope: Scope, test_database_dsn: str) -> None:
     workspace = Workspace.create("client")
     engagement = Engagement.create(workspace.id, "shop", scope, created_at=now)
     artifact = ArtifactRef.create(engagement.id, b"proof", "text/plain", "user_a", created_at=now)
@@ -130,14 +117,16 @@ async def test_graph_and_evidence_round_trip(now: datetime, scope: Scope) -> Non
     node = GraphNode.create(engagement.id, "asset", "shop", {"origin": "https://example.com"}, provenance)
     graph = DomainGraph(engagement.id, GraphKind.ASSET).put_node(node)
 
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         await uow.artifacts.add(workspace.id, artifact)
         await uow.evidence.add(workspace.id, evidence)
         await uow.graphs.add(workspace.id, graph)
         await uow.commit()
 
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         assert await uow.evidence.get(workspace.id, evidence.id) == evidence
+        assert await uow.evidence.get_many(workspace.id, (evidence.id,)) == (evidence,)
+        assert await uow.evidence.get_many(new_id(), (evidence.id,)) == ()
         assert await uow.graphs.get(workspace.id, engagement.id, GraphKind.ASSET) == graph
         await uow.commit()
 
@@ -157,19 +146,26 @@ class AlwaysFailingPublisher:
         raise RuntimeError("permanent")
 
 
+class SuccessfulPublisher:
+    async def publish(self, event: EventEnvelope) -> None:
+        return None
+
+
 @pytest.mark.asyncio
-async def test_outbox_retries_then_publishes_and_inbox_deduplicates(scope: Scope, now: datetime) -> None:
+async def test_outbox_retries_then_publishes_and_inbox_deduplicates(
+    scope: Scope, now: datetime, test_database_dsn: str
+) -> None:
     workspace = Workspace.create("client")
     engagement = Engagement.create(workspace.id, "shop", scope, created_at=now)
     event = make_event(workspace, engagement, now)
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         await uow.events.append(workspace.id, event)
         await uow.commit()
 
     publisher = FailingOncePublisher()
-    relay = PostgresOutboxRelay(DSN, publisher)
+    relay = PostgresOutboxRelay(test_database_dsn, publisher)
     assert await relay.run_once() == 0
-    async with await psycopg.AsyncConnection.connect(DSN) as connection:
+    async with await psycopg.AsyncConnection.connect(test_database_dsn) as connection:
         await connection.execute("UPDATE outbox SET available_at = NOW()")
         inbox = PostgresInbox(connection)
         assert await inbox.try_record("worker", event.event_id)
@@ -180,22 +176,33 @@ async def test_outbox_retries_then_publishes_and_inbox_deduplicates(scope: Scope
 
 
 @pytest.mark.asyncio
-async def test_outbox_moves_permanent_failure_to_dead_letter(scope: Scope, now: datetime) -> None:
+async def test_outbox_moves_permanent_failure_to_dead_letter(
+    scope: Scope, now: datetime, test_database_dsn: str
+) -> None:
     workspace = Workspace.create("client")
     engagement = Engagement.create(workspace.id, "shop", scope, created_at=now)
-    async with PostgresUnitOfWork(DSN) as uow:
-        await uow.events.append(workspace.id, make_event(workspace, engagement, now))
+    event = make_event(workspace, engagement, now)
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
+        await uow.events.append(workspace.id, event)
         await uow.commit()
 
-    relay = PostgresOutboxRelay(DSN, AlwaysFailingPublisher(), max_attempts=1)
+    relay = PostgresOutboxRelay(test_database_dsn, AlwaysFailingPublisher(), max_attempts=1)
     assert await relay.run_once() == 0
 
-    async with await psycopg.AsyncConnection.connect(DSN) as connection:
+    async with await psycopg.AsyncConnection.connect(test_database_dsn) as connection:
         cursor = await connection.execute("SELECT dead_lettered_at, last_error FROM outbox")
         row = await cursor.fetchone()
     assert row is not None
     assert row[0] is not None
     assert row[1] == "RuntimeError"
+
+    admin = PostgresOutboxAdmin(test_database_dsn)
+    dead = await admin.list_dead_letters()
+    assert len(dead) == 1 and dead[0].event.event_id == event.event_id
+    assert dead[0].last_error == "RuntimeError"
+    assert await admin.retry(event.event_id)
+    assert await PostgresOutboxRelay(test_database_dsn, SuccessfulPublisher()).run_once() == 1
+    assert await admin.list_dead_letters() == ()
 
 
 class FixedClock:
@@ -207,16 +214,16 @@ class FixedClock:
 
 
 @pytest.mark.asyncio
-async def test_concurrent_dispatch_cannot_overspend_budget(scope: Scope, now: datetime) -> None:
+async def test_concurrent_dispatch_cannot_overspend_budget(scope: Scope, now: datetime, test_database_dsn: str) -> None:
     workspace = Workspace.create("client")
     engagement = Engagement.create(workspace.id, "shop", scope, created_at=now)
     engagement = engagement.with_goals((Goal.create("Goal", "Proof"),), now).mark_ready(now).start(now)
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         await uow.workspaces.add(workspace.id, workspace)
         await uow.engagements.add(workspace.id, engagement)
         await uow.commit()
 
-    service = ActionService(lambda: PostgresUnitOfWork(DSN), FixedClock(now))
+    service = ActionService(lambda: PostgresUnitOfWork(test_database_dsn), FixedClock(now))
     budget = await service.create_budget(
         workspace.id,
         engagement.id,
@@ -266,7 +273,7 @@ async def test_concurrent_dispatch_cannot_overspend_budget(scope: Scope, now: da
 
     assert sum(not isinstance(result, Exception) for result in results) == 1
     assert sum(isinstance(result, OptimisticConcurrencyError | BudgetExceeded) for result in results) == 1
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         account = await uow.budgets.get(workspace.id, budget.id)
         assert account is not None
         assert account.reserved.requests == 4
@@ -275,23 +282,63 @@ async def test_concurrent_dispatch_cannot_overspend_budget(scope: Scope, now: da
 
 
 @pytest.mark.asyncio
-async def test_planning_state_round_trip(scope: Scope, now: datetime) -> None:
+async def test_planning_state_round_trip(scope: Scope, now: datetime, test_database_dsn: str) -> None:
     workspace = Workspace.create("client")
     engagement = Engagement.create(workspace.id, "shop", scope, created_at=now)
     planning = PlanningState.create(engagement.id, created_at=now)
     fingerprint = Fingerprint.create("test", {"action": 1})
 
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         await uow.planning.add(workspace.id, planning)
         await uow.commit()
 
     planning = planning.record_execution(fingerprint, failed=True, polling=True, now=now)
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         await uow.planning.save(workspace.id, planning, 1)
         await uow.commit()
 
-    async with PostgresUnitOfWork(DSN) as uow:
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
         restored = await uow.planning.get(workspace.id, planning.id)
         assert restored == planning
         assert await uow.planning.list(workspace.id, engagement.id) == (planning,)
         await uow.commit()
+
+
+@pytest.mark.asyncio
+async def test_pooled_uow_opens_lazily_and_closes_cleanly(test_database_dsn: str) -> None:
+    workspace = Workspace.create("pooled")
+    pool = create_postgres_pool(test_database_dsn, max_size=2)
+    try:
+        async with PostgresUnitOfWork(test_database_dsn, pool=pool) as uow:
+            await uow.workspaces.add(workspace.id, workspace)
+            await uow.commit()
+        async with PostgresUnitOfWork(test_database_dsn, pool=pool) as uow:
+            assert await uow.workspaces.get(workspace.id, workspace.id) == workspace
+            await uow.commit()
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_outbox_ack_requires_current_claim_ownership(scope: Scope, now: datetime, test_database_dsn: str) -> None:
+    workspace = Workspace.create("client")
+    engagement = Engagement.create(workspace.id, "shop", scope, created_at=now)
+    event = make_event(workspace, engagement, now)
+    async with PostgresUnitOfWork(test_database_dsn) as uow:
+        await uow.events.append(workspace.id, event)
+        await uow.commit()
+
+    class StealClaimPublisher:
+        async def publish(self, event: EventEnvelope) -> None:
+            async with await psycopg.AsyncConnection.connect(test_database_dsn) as connection:
+                await connection.execute(
+                    "UPDATE outbox SET claim_token = %s WHERE event_id = %s",
+                    (uuid4(), event.event_id),
+                )
+
+    relay = PostgresOutboxRelay(test_database_dsn, StealClaimPublisher())
+    assert await relay.run_once() == 0
+    async with await psycopg.AsyncConnection.connect(test_database_dsn) as connection:
+        cursor = await connection.execute("SELECT published_at FROM outbox WHERE event_id = %s", (event.event_id,))
+        row = await cursor.fetchone()
+    assert row is not None and row[0] is None

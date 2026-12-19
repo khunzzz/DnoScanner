@@ -3,23 +3,90 @@ from __future__ import annotations
 import ssl
 import time
 from collections.abc import Iterable
+from typing import Any, cast
 from urllib.parse import urlsplit
 
+import anyio
 import httpcore
 import httpx
-from httpcore._backends.anyio import AnyIOBackend
-from httpcore._backends.base import SOCKET_OPTION, AsyncNetworkStream
+from anyio.abc import SocketAttribute
+from anyio.streams.tls import TLSAttribute, TLSStream
 
+from dnoscanner.contracts.traffic import ConnectionKind, EndpointEvidence
 from dnoscanner.domain.engagement import Origin
 from dnoscanner.ports.execution import ResolvedEndpoint
-from dnoscanner.ports.http import HttpRequestData, HttpResponseData
+from dnoscanner.ports.http import HttpConnectionMetadata, HttpRequestData, HttpResponseData
 
 
 class ResponseTooLarge(RuntimeError):
     pass
 
 
-class _PinnedBackend(AnyIOBackend):
+class _AnyIOStream(httpcore.AsyncNetworkStream):
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    async def read(
+        self,
+        max_bytes: int,
+        timeout: float | None = None,  # noqa: ASYNC109
+    ) -> bytes:
+        try:
+            if timeout is None:
+                return cast(bytes, await self._stream.receive(max_bytes))
+            with anyio.fail_after(timeout):
+                return cast(bytes, await self._stream.receive(max_bytes))
+        except anyio.EndOfStream:
+            return b""
+
+    async def write(
+        self,
+        buffer: bytes,
+        timeout: float | None = None,  # noqa: ASYNC109
+    ) -> None:
+        if timeout is None:
+            await self._stream.send(buffer)
+            return
+        with anyio.fail_after(timeout):
+            await self._stream.send(buffer)
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+    async def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,  # noqa: ASYNC109
+    ) -> httpcore.AsyncNetworkStream:
+        if timeout is None:
+            stream = await TLSStream.wrap(
+                self._stream,
+                hostname=server_hostname,
+                ssl_context=ssl_context,
+                standard_compatible=False,
+                server_side=False,
+            )
+        else:
+            with anyio.fail_after(timeout):
+                stream = await TLSStream.wrap(
+                    self._stream,
+                    hostname=server_hostname,
+                    ssl_context=ssl_context,
+                    standard_compatible=False,
+                    server_side=False,
+                )
+        return _AnyIOStream(stream)
+
+    def get_extra_info(self, info: str) -> Any:
+        if info == "socket":
+            return self._stream.extra(SocketAttribute.raw_socket)  # noqa: S610
+        if info == "ssl_object" and isinstance(self._stream, TLSStream):
+            return self._stream.extra(TLSAttribute.ssl_object)  # noqa: S610
+        return None
+
+
+class _PinnedBackend(httpcore.AsyncNetworkBackend):
     def __init__(self, endpoint: ResolvedEndpoint) -> None:
         self._endpoint = endpoint
 
@@ -27,17 +94,38 @@ class _PinnedBackend(AnyIOBackend):
         self,
         host: str,
         port: int,
-        timeout: float | None = None,
+        timeout: float | None = None,  # noqa: ASYNC109
         local_address: str | None = None,
-        socket_options: Iterable[SOCKET_OPTION] | None = None,
-    ) -> AsyncNetworkStream:
-        return await super().connect_tcp(
-            self._endpoint.ip,
-            self._endpoint.port,
-            timeout,
-            local_address,
-            socket_options,
-        )
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        del host, port
+        if timeout is None:
+            stream = await anyio.connect_tcp(self._endpoint.ip, self._endpoint.port, local_host=local_address)
+        else:
+            with anyio.fail_after(timeout):
+                stream = await anyio.connect_tcp(self._endpoint.ip, self._endpoint.port, local_host=local_address)
+        if socket_options:
+            raw_socket = stream.extra(SocketAttribute.raw_socket)  # noqa: S610
+            for option in socket_options:
+                if len(option) != 3:
+                    raise ValueError("Unsupported socket option shape")
+                raw_socket.setsockopt(*option)
+        return _AnyIOStream(stream)
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,  # noqa: ASYNC109
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        del socket_options
+        if timeout is None:
+            return _AnyIOStream(await anyio.connect_unix(path))
+        with anyio.fail_after(timeout):
+            return _AnyIOStream(await anyio.connect_unix(path))
+
+    async def sleep(self, seconds: float) -> None:
+        await anyio.sleep(seconds)
 
 
 class _PoolTransport(httpx.AsyncBaseTransport):
@@ -115,13 +203,18 @@ class HttpxTransport:
             default_port = 443 if origin.scheme == "https" else 80
             host = f"[{origin.host}]" if ":" in origin.host else origin.host
             headers.append(("Host", host if origin.port == default_port else f"{host}:{origin.port}"))
-        ssl_context = ssl.create_default_context() if self._verify else ssl._create_unverified_context()
+        if self._verify:
+            ssl_context = ssl.create_default_context()
+        else:
+            ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ssl_context.check_hostname = False
+            ssl_context.verify_mode = ssl.CERT_NONE
         pool: httpcore.AsyncConnectionPool | httpcore.AsyncHTTPProxy
         if self._proxy_url is None:
             pool = httpcore.AsyncConnectionPool(
                 ssl_context=ssl_context,
                 http1=True,
-                http2=False,
+                http2=True,
                 retries=0,
                 network_backend=_PinnedBackend(endpoint),
                 max_connections=1,
@@ -132,7 +225,7 @@ class HttpxTransport:
                 self._proxy_url,
                 ssl_context=ssl_context,
                 http1=True,
-                http2=False,
+                http2=True,
                 retries=0,
                 max_connections=1,
                 max_keepalive_connections=0,
@@ -157,6 +250,22 @@ class HttpxTransport:
             headers=tuple(response.headers.multi_items()),
             body=response.content,
             duration_ms=int((time.monotonic() - started) * 1000),
+            connection=self._connection(endpoint),
+        )
+
+    def _connection(self, endpoint: ResolvedEndpoint) -> HttpConnectionMetadata:
+        if self._proxy_url is None:
+            return HttpConnectionMetadata(
+                connected=EndpointEvidence(host=endpoint.ip, port=endpoint.port, family=endpoint.family),
+                kind=ConnectionKind.DIRECT,
+            )
+        parsed = urlsplit(self._proxy_url)
+        if parsed.hostname is None:
+            raise ValueError("Caido proxy hostname is missing")
+        return HttpConnectionMetadata(
+            connected=EndpointEvidence(host=parsed.hostname, port=parsed.port or 80),
+            kind=ConnectionKind.PROXY,
+            transformations=("caido",),
         )
 
     @staticmethod

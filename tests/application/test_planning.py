@@ -6,17 +6,18 @@ from uuid import uuid4
 
 import pytest
 
+from dnoscanner.application.errors import OptimisticConcurrencyError
 from dnoscanner.application.planning import PlanningService, PlanningSignals
 from dnoscanner.domain.budget import BudgetAccount, Usage
 from dnoscanner.domain.coverage import CoverageRecord, ObservationBounds, WebCoverageCell
 from dnoscanner.domain.engagement import Engagement, Goal, Scope, Workspace
 from dnoscanner.domain.errors import InvariantViolation
 from dnoscanner.domain.execution import ActionSpec, Intent
-from dnoscanner.domain.hypothesis import Hypothesis
-from dnoscanner.domain.ids import AssetId, EngagementId, EvidenceId, new_id
+from dnoscanner.domain.hypothesis import Hypothesis, NegativeResult
+from dnoscanner.domain.ids import AssetId, EngagementId, EvidenceId, WorkspaceId, new_id
 from dnoscanner.domain.planning import CompletionStatus, PlanningState, RecoveryAction
 from dnoscanner.infrastructure.persistence.memory import InMemoryState, InMemoryUnitOfWork
-from dnoscanner.ports.agents import PlannerProposal, PlanningContext
+from dnoscanner.ports.agents import PlannerFailureKind, PlannerProposal, PlanningContext
 
 
 class FixedClock:
@@ -247,3 +248,100 @@ async def test_shadow_mode_records_telemetry_without_domain_mutations(
     assert not state.records.get("planning")
     event = next(item for item in state.events if item.event_type == "planning.shadow_completed")
     assert event.payload["model_id"] == "shadow-test"
+
+
+class LockCheckingAgent(FakeAgent):
+    def __init__(self, state: InMemoryState) -> None:
+        super().__init__([])
+        self.state = state
+        self.lock_held: bool | None = None
+
+    async def plan(self, context: PlanningContext) -> PlannerProposal:
+        self.lock_held = self.state.lock.locked()
+        return await super().plan(context)
+
+
+class MutatingAgent(FakeAgent):
+    def __init__(self, engagement_id: EngagementId, asset_id: AssetId, now: datetime) -> None:
+        super().__init__([])
+        self.engagement_id = engagement_id
+        self.asset_id = asset_id
+        self.now = now
+        self.state: InMemoryState | None = None
+        self.workspace_id: WorkspaceId | None = None
+
+    async def plan(self, context: PlanningContext) -> PlannerProposal:
+        assert self.state is not None and self.workspace_id is not None
+        async with InMemoryUnitOfWork(self.state) as uow:
+            await uow.hypotheses.add(
+                self.workspace_id,
+                make_hypothesis(context.engagement_id, self.asset_id, self.now),
+            )
+            await uow.commit()
+        return await super().plan(context)
+
+
+@pytest.mark.asyncio
+async def test_planner_is_called_outside_uow_lock(scope: Scope, now: datetime) -> None:
+    placeholder = FakeAgent([])
+    state, _, workspace, engagement, _ = await setup(scope, now, placeholder)
+    agent = LockCheckingAgent(state)
+    service = PlanningService(lambda: InMemoryUnitOfWork(state), FixedClock(now), agent)
+
+    await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
+
+    assert agent.lock_held is False
+
+
+@pytest.mark.asyncio
+async def test_negative_history_signal_changes_planning_state_hash(scope: Scope, now: datetime) -> None:
+    agent = FakeAgent([])
+    _, service, workspace, engagement, _ = await setup(scope, now, agent)
+    await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
+    await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
+    assert len(agent.contexts) == 1
+
+    negative = NegativeResult("example.com", "/orders", "GET", "user_a", (), EvidenceId(new_id()), now)
+    result = await service.run_round(
+        workspace.id,
+        engagement.id,
+        signals=PlanningSignals(negative_history=(negative,)),
+        actor="planner",
+        correlation_id=uuid4(),
+    )
+
+    assert result.planner_called
+    assert len(agent.contexts) == 2
+
+
+@pytest.mark.asyncio
+async def test_concurrent_mutation_invalidates_planner_snapshot(
+    scope: Scope,
+    now: datetime,
+    asset_id: AssetId,
+) -> None:
+    engagement_id = EngagementId(new_id())
+    agent = MutatingAgent(engagement_id, asset_id, now)
+    state, _, workspace, engagement, _ = await setup(scope, now, agent, engagement_id)
+    agent.state = state
+    agent.workspace_id = workspace.id
+    service = PlanningService(lambda: InMemoryUnitOfWork(state), FixedClock(now), agent)
+
+    with pytest.raises(OptimisticConcurrencyError):
+        await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
+
+    assert not state.records.get("planning")
+    assert not any(item.event_type == "planning.round_completed" for item in state.events)
+
+
+@pytest.mark.asyncio
+async def test_planner_provider_failure_is_explicitly_degraded(scope: Scope, now: datetime) -> None:
+    agent = FakeAgent([PlannerProposal(failure=PlannerFailureKind.UNAVAILABLE)])
+    _, service, workspace, engagement, _ = await setup(scope, now, agent)
+
+    result = await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
+
+    assert result.planner_failure is PlannerFailureKind.UNAVAILABLE
+    assert result.decision.status == CompletionStatus.DEGRADED
+    assert result.recovery is not None
+    assert result.recovery.action == RecoveryAction.REQUEST_CAPABILITY

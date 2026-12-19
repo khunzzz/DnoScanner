@@ -10,7 +10,15 @@ from dnoscanner.application.observations import ObservationService
 from dnoscanner.application.sessions import SessionBroker
 from dnoscanner.application.traffic import TrafficService
 from dnoscanner.application.unit_of_work import UnitOfWork
-from dnoscanner.contracts.traffic import ReplayMode, RequestTemplate, TrafficExchange, ValueSpec
+from dnoscanner.contracts.traffic import (
+    ConnectionKind,
+    ConnectionProvenance,
+    EndpointEvidence,
+    ReplayMode,
+    RequestTemplate,
+    TrafficExchange,
+    ValueSpec,
+)
 from dnoscanner.domain.budget import Usage
 from dnoscanner.domain.common import Fingerprint, canonical_json, deterministic_id
 from dnoscanner.domain.coverage import CoverageRecord, CoverageState, WebCoverageCell
@@ -33,7 +41,7 @@ from dnoscanner.infrastructure.execution.scoped import ScopeResolver
 from dnoscanner.ports.artifacts import ArtifactStore
 from dnoscanner.ports.clock import Clock
 from dnoscanner.ports.execution import ExecutionContext, ExecutorOutcome, ExecutorResult, ResolvedEndpoint
-from dnoscanner.ports.http import HttpRequestData, HttpResponseData, HttpTransport
+from dnoscanner.ports.http import HttpConnectionMetadata, HttpRequestData, HttpResponseData, HttpTransport
 from dnoscanner.ports.rate_limits import RequestGate
 from dnoscanner.ports.secrets import SecretVault
 
@@ -100,26 +108,12 @@ class HttpReplayExecutor:
             except KeyError as exc:
                 raise ReplayExecutionError("Noise profile is unavailable") from exc
             limit = profile.for_origin(template.origin)
-            session: Session | None = None
-            if role != "anonymous":
-                session = await self._sessions.prepare(
-                    context.workspace_id,
-                    action.engagement_id,
-                    template.origin,
-                    role,
-                    actor="executor",
-                    correlation_id=context.correlation_id,
-                )
+            session = await self._prepare_session(context, action, template, role)
             all_evidence: list[EvidenceId] = []
             calls = 0
             resolved: ResolvedEndpoint | None = None
             while True:
-                request = await self._request(template, role, session)
-                if session is not None:
-                    request = await self._sessions.before_request(session, request)
-                request = self._finalize_request(request)
-                if self._proxy_chain:
-                    request = self._with_correlation(request, action)
+                request = await self._prepared_request(template, role, session, action)
                 endpoint = await self._resolver.resolve(context.scope, template.origin, self._clock.now())
                 resolved = endpoint
                 async with self._gate.acquire(
@@ -154,6 +148,7 @@ class HttpReplayExecutor:
                     action,
                     template,
                     response,
+                    resolved,
                     replay_mode,
                     role,
                     session,
@@ -184,33 +179,17 @@ class HttpReplayExecutor:
                         )
                         continue
                 break
-            observation = Observation(
-                id=observation_id,
-                engagement_id=action.engagement_id,
-                action_id=action.id,
-                source="http.replay",
-                observed_at=self._clock.now(),
-                evidence_ids=tuple(all_evidence),
-                summary=f"Fresh {replay_mode.value} {template.method} {template.path} returned {response.status_code}",
-            )
-            asset_id = AssetId(
-                deterministic_id("dnoscanner.asset.v1", (str(action.engagement_id), template.origin.key))
-            )
-            coverage_id = await self._coverage(context, template, role, asset_id)
-            await self._observations.record(
-                context.workspace_id,
-                observation,
-                anchor_asset_id=asset_id,
-                coverage_id=coverage_id,
-                actor="executor",
-                correlation_id=context.correlation_id,
-            )
-            return ExecutorResult(
-                outcome=ExecutorOutcome.SUCCEEDED,
-                actual=Usage(actions=1, side_effects=int(action.spec.side_effecting), requests=calls),
-                receipt=Fingerprint.create("dnoscanner.replay.receipt.v1", str(observation_id)).value,
-                observation_id=observation_id,
-                resolved_addresses=(resolved,) if resolved is not None else (),
+            return await self._record_result(
+                context,
+                action,
+                template,
+                replay_mode,
+                response,
+                observation_id,
+                all_evidence,
+                calls,
+                resolved,
+                role,
             )
         except Exception as exc:
             outcome = ExecutorOutcome.UNKNOWN if sent and action.spec.side_effecting else ExecutorOutcome.FAILED
@@ -219,6 +198,79 @@ class HttpReplayExecutor:
                 reason=f"HTTP replay failed: {type(exc).__name__}",
                 actual=Usage(actions=1, side_effects=int(action.spec.side_effecting)),
             )
+
+    async def _prepare_session(
+        self,
+        context: ExecutionContext,
+        action: Action,
+        template: RequestTemplate,
+        role: str,
+    ) -> Session | None:
+        if role == "anonymous":
+            return None
+        return await self._sessions.prepare(
+            context.workspace_id,
+            action.engagement_id,
+            template.origin,
+            role,
+            actor="executor",
+            correlation_id=context.correlation_id,
+        )
+
+    async def _prepared_request(
+        self,
+        template: RequestTemplate,
+        role: str,
+        session: Session | None,
+        action: Action,
+    ) -> HttpRequestData:
+        request = await self._request(template, role, session)
+        if session is not None:
+            request = await self._sessions.before_request(session, request)
+        request = self._finalize_request(request)
+        if self._proxy_chain:
+            request = self._with_correlation(request, action)
+        return request
+
+    async def _record_result(
+        self,
+        context: ExecutionContext,
+        action: Action,
+        template: RequestTemplate,
+        replay_mode: ReplayMode,
+        response: HttpResponseData,
+        observation_id: ObservationId,
+        evidence_ids: list[EvidenceId],
+        calls: int,
+        resolved: ResolvedEndpoint | None,
+        role: str,
+    ) -> ExecutorResult:
+        observation = Observation(
+            id=observation_id,
+            engagement_id=action.engagement_id,
+            action_id=action.id,
+            source="http.replay",
+            observed_at=self._clock.now(),
+            evidence_ids=tuple(evidence_ids),
+            summary=f"Fresh {replay_mode.value} {template.method} {template.path} returned {response.status_code}",
+        )
+        asset_id = AssetId(deterministic_id("dnoscanner.asset.v1", (str(action.engagement_id), template.origin.key)))
+        coverage_id = await self._coverage(context, template, role, asset_id)
+        await self._observations.record(
+            context.workspace_id,
+            observation,
+            anchor_asset_id=asset_id,
+            coverage_id=coverage_id,
+            actor="executor",
+            correlation_id=context.correlation_id,
+        )
+        return ExecutorResult(
+            outcome=ExecutorOutcome.SUCCEEDED,
+            actual=Usage(actions=1, side_effects=int(action.spec.side_effecting), requests=calls),
+            receipt=Fingerprint.create("dnoscanner.replay.receipt.v1", str(observation_id)).value,
+            observation_id=observation_id,
+            resolved_addresses=(resolved,) if resolved is not None else (),
+        )
 
     async def _request(self, template: RequestTemplate, role: str, session: Session | None) -> HttpRequestData:
         headers: list[tuple[str, str]] = []
@@ -269,7 +321,8 @@ class HttpReplayExecutor:
     ) -> bytes | None:
         if value.value is not None:
             return value.value.encode("utf-8")
-        assert value.secret_ref is not None
+        if value.secret_ref is None:
+            raise ReplayExecutionError("Secret value requires a reference")
         credential = self._credential(session, name)
         current_reference = None
         if session is not None:
@@ -298,7 +351,8 @@ class HttpReplayExecutor:
                     session,
                     required=True,
                 )
-                assert secret is not None
+                if secret is None:
+                    raise ReplayExecutionError("Required secret material is unavailable")
                 self._replace_json(value, replacement.pointer, secret.decode("utf-8"))
             return canonical_json(value).encode("utf-8")
         if template.body.media_type == "application/x-www-form-urlencoded":
@@ -315,7 +369,8 @@ class HttpReplayExecutor:
                         session,
                         required=True,
                     )
-                    assert secret is not None
+                    if secret is None:
+                        raise ReplayExecutionError("Required secret material is unavailable")
                     item = secret.decode("utf-8")
                 parameters.append((name, item))
             return urlencode(parameters).encode("utf-8")
@@ -328,7 +383,8 @@ class HttpReplayExecutor:
             session,
             required=True,
         )
-        assert secret is not None
+        if secret is None:
+            raise ReplayExecutionError("Required secret material is unavailable")
         return secret
 
     async def _capture_exchange(
@@ -387,6 +443,7 @@ class HttpReplayExecutor:
         action: Action,
         template: RequestTemplate,
         response: HttpResponseData,
+        resolved: ResolvedEndpoint,
         mode: ReplayMode,
         role: str,
         session: Session | None,
@@ -406,6 +463,10 @@ class HttpReplayExecutor:
                     parsed.port or (443 if parsed.scheme == "https" else 80),
                 )
                 redirect_in_scope = context.scope.allows_origin(redirect_origin, self._clock.now())
+        connection_metadata = response.connection or HttpConnectionMetadata(
+            connected=EndpointEvidence(host=resolved.ip, port=resolved.port, family=resolved.family),
+            kind=ConnectionKind.DIRECT,
+        )
         exchange = TrafficExchange(
             id=TrafficExchangeId(deterministic_id("dnoscanner.traffic.v1", (str(action.id), call))),
             engagement_id=action.engagement_id,
@@ -439,6 +500,12 @@ class HttpReplayExecutor:
             redirect_in_scope=redirect_in_scope,
             recorded_at=self._clock.now(),
             proxy_chain=self._proxy_chain,
+            connection=ConnectionProvenance(
+                resolved=EndpointEvidence(host=resolved.ip, port=resolved.port, family=resolved.family),
+                connected=connection_metadata.connected,
+                kind=connection_metadata.kind,
+                transformations=connection_metadata.transformations or self._proxy_chain,
+            ),
         )
         await self._traffic.record(
             context.workspace_id,

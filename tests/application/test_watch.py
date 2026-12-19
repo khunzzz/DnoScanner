@@ -74,7 +74,7 @@ async def test_watch_poll_is_incremental_and_projects_traffic(
     assert repeated.traffic == ()
     assert repeated.cursor == snapshot.cursor
 
-    monkeypatch.setattr("dnoscanner.cli._container", lambda state: SimpleNamespace(watch=service))
+    monkeypatch.setattr("dnoscanner.cli_commands.execution._container", lambda state: SimpleNamespace(watch=service))
     result = await asyncio.to_thread(
         lambda: CliRunner().invoke(
             cli,

@@ -13,6 +13,13 @@ def test_version() -> None:
     assert result.output.strip() == f"dnoscanner, version {__version__}"
 
 
+def test_model_probe_help() -> None:
+    result = CliRunner().invoke(cli, ["model", "doctor", "--help"])
+
+    assert result.exit_code == 0
+    assert "--probe" in result.output
+
+
 def test_model_doctor_does_not_expose_api_key(monkeypatch) -> None:
     from dnoscanner.settings import get_settings
 
@@ -91,6 +98,13 @@ def test_register_help() -> None:
 
     assert result.exit_code == 0
     assert "--role" in result.output
+
+
+def test_outbox_help() -> None:
+    result = CliRunner().invoke(cli, ["outbox", "retry", "--help"])
+
+    assert result.exit_code == 0
+    assert "EVENT_ID" in result.output
 
 
 def test_knowledge_and_domain_pack_help() -> None:

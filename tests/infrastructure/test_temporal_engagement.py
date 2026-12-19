@@ -28,7 +28,7 @@ from .test_temporal_workflows import (
     workflow_input,
 )
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.temporal]
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")

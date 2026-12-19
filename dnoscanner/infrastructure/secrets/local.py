@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -38,7 +39,8 @@ class LocalSecretVault:
             return await asyncio.to_thread(self._rotate_locked, reference, payload)
 
     async def revoke(self, reference: SecretRef) -> None:
-        await asyncio.to_thread(self._revoke_sync, reference)
+        async with self._lock:
+            await asyncio.to_thread(self._revoke_sync, reference)
 
     async def reference(self, reference: SecretRef) -> str:
         self._validate(reference)
@@ -47,6 +49,9 @@ class LocalSecretVault:
     async def structure(self, reference: SecretRef) -> SecretStructure:
         self._validate(reference)
         return SecretStructure(type="opaque", claims={"engagement_id": str(reference.engagement_id)})
+
+    def backup_key_fingerprint(self) -> str:
+        return hashlib.sha256(self._key()).hexdigest()
 
     async def material(self, reference: SecretRef, *, capability: str) -> bytes:
         if capability not in {
@@ -65,24 +70,28 @@ class LocalSecretVault:
         path = self._secret_path(reference)
         with self._directory_lock(engagement_id, identifier):
             if path.exists():
-                if self._material_sync(reference) != payload:
+                if self._material_unlocked(reference) != payload:
                     raise SecretVaultError("Deterministic secret ID is already bound to another value")
                 return reference
             self._write(reference, payload)
         return reference
 
     def _rotate_locked(self, reference: SecretRef, payload: bytes) -> SecretRef:
-        self._validate(reference)
-        directory = self._directory(reference.engagement_id, reference.id)
-        versions = [int(path.stem) for path in directory.glob("*.json") if path.stem.isdigit()]
-        if not versions or reference.version != max(versions):
-            raise SecretVaultError("Only the latest secret version can be rotated")
-        rotated = SecretRef(reference.id, reference.engagement_id, reference.version + 1)
         with self._directory_lock(reference.engagement_id, reference.id):
+            self._validate(reference)
+            directory = self._directory(reference.engagement_id, reference.id)
+            versions = [int(path.stem) for path in directory.glob("*.json") if path.stem.isdigit()]
+            if not versions or reference.version != max(versions):
+                raise SecretVaultError("Only the latest secret version can be rotated")
+            rotated = SecretRef(reference.id, reference.engagement_id, reference.version + 1)
             self._write(rotated, payload)
-        return rotated
+            return rotated
 
     def _material_sync(self, reference: SecretRef) -> bytes:
+        with self._directory_lock(reference.engagement_id, reference.id):
+            return self._material_unlocked(reference)
+
+    def _material_unlocked(self, reference: SecretRef) -> bytes:
         self._validate(reference)
         path = self._secret_path(reference)
         try:
@@ -111,8 +120,9 @@ class LocalSecretVault:
         self._atomic_write(path, json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode())
 
     def _revoke_sync(self, reference: SecretRef) -> None:
-        self._validate(reference)
-        self._atomic_write(self._directory(reference.engagement_id, reference.id) / "revoked", b"")
+        with self._directory_lock(reference.engagement_id, reference.id):
+            self._validate(reference)
+            self._atomic_write(self._directory(reference.engagement_id, reference.id) / "revoked", b"")
 
     def _validate(self, reference: SecretRef) -> None:
         if re.fullmatch(r"[0-9a-f]{32}", reference.id) is None:
@@ -123,24 +133,15 @@ class LocalSecretVault:
     def _key(self) -> bytes:
         self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = self._root / "master.key"
-        try:
-            descriptor = os.open(path, os.O_RDONLY)
-        except FileNotFoundError:
+        lock_path = self._root / ".master.lock"
+        with lock_path.open("a+b") as stream:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
             try:
-                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except FileExistsError:
-                return path.read_bytes()
-            else:
-                key = os.urandom(32)
-                os.write(descriptor, key)
-                os.fsync(descriptor)
-                os.close(descriptor)
-                return key
-        else:
-            try:
-                key = os.read(descriptor, 32)
+                if not path.exists():
+                    self._atomic_write(path, os.urandom(32))
+                key = path.read_bytes()
             finally:
-                os.close(descriptor)
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
         if len(key) != 32:
             raise SecretVaultError("Vault master key must contain 32 bytes")
         return key
@@ -177,10 +178,10 @@ class LocalSecretVault:
         temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
         try:
             with temporary.open("xb") as stream:
-                os.chmod(temporary, 0o600)
+                temporary.chmod(0o600)
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, path)
+            temporary.replace(path)
         finally:
             temporary.unlink(missing_ok=True)

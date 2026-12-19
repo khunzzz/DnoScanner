@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -8,6 +9,15 @@ from dnoscanner.domain.common import Fingerprint
 from dnoscanner.domain.evidence import EvidenceQuote, EvidenceRole
 from dnoscanner.domain.finding import Finding
 from dnoscanner.domain.ids import ArtifactId, EngagementId, EvidenceId, FindingId
+
+
+class ReportFormat(StrEnum):
+    JSON = "json"
+    MD = "md"
+    HTML = "html"
+    ZIP = "zip"
+    SARIF = "sarif"
+    HAR = "har"
 
 
 class EngagementReport(BaseModel):

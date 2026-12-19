@@ -39,6 +39,8 @@ class ExtensionManifest(BaseModel):
     capabilities: tuple[str, ...]
     input_schema_json: str
     output_schema_json: str
+    validation_command: tuple[str, ...] = ("extension-check", "--offline")
+    canary_command: tuple[str, ...] = ("extension-check", "--canary")
     resources: ResourceNeeds = Field(default_factory=ResourceNeeds)
     platforms: tuple[str, ...]
     image_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
@@ -55,6 +57,13 @@ class ExtensionManifest(BaseModel):
     def validate_unique(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         if not value or len(set(value)) != len(value):
             raise ValueError("Extension capabilities and platforms must be unique and non-empty")
+        return value
+
+    @field_validator("validation_command", "canary_command")
+    @classmethod
+    def validate_command(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not value or any(not item or "\x00" in item for item in value):
+            raise ValueError("Extension validation commands must be non-empty")
         return value
 
     @field_validator("input_schema_json", "output_schema_json")

@@ -419,7 +419,9 @@ dnoscanner --workspace <workspace-id> --engagement <engagement-id> plan round --
 
 Shadow round пишет `planning.shadow_completed` с model/context/tokens metrics, но не создаёт hypotheses, intents и не изменяет PlanningState. Provider по умолчанию выключен.
 
-Context Compiler детерминированно объединяет повторные observations с сохранением всех source observation/evidence IDs и убирает artifact slices с повторным SHA-256. `ContextOptimization` измеряет фактические prompt bytes/tokens до и после, duration, observation/evidence reference recall и artifact-content recall. Метрики входят в planning events и OpenTelemetry; сохранённый контекст можно замерить через `dnoscanner eval compact ./context.json --output ./compact.json`.
+Context Compiler детерминированно объединяет повторные observations с сохранением всех source observation/evidence IDs и убирает artifact slices с повторным SHA-256. `ContextOptimization` измеряет фактические prompt bytes/tokens до и после, duration, observation/evidence reference recall и artifact-content recall. Метрики входят в planning events и OpenTelemetry; compaction quality gate требует recall=1.0 и неизменные non-compacted sections. Сохранённый контекст можно измерить через `dnoscanner eval compact ./context.json --output ./compact.json`, `dnoscanner eval benchmark ./context.json --iterations 100 --output ./benchmark.json` и `dnoscanner eval profile ./context.json --output ./profile.txt`.
+
+OpenTelemetry SDK metrics включается через `DNOSCANNER_TELEMETRY__METRICS_ENDPOINT=http://<collector>:4318`; service name и export interval задаются через `DNOSCANNER_TELEMETRY__SERVICE_NAME` и `DNOSCANNER_TELEMETRY__EXPORT_INTERVAL_MS`. HTTP/DB auto-instrumentation и raw payload attributes не используются.
 
 Provider profiles поддерживают local, OpenRouter, DeepSeek, GLM и Kimi, включая Kimi Code и GLM Coding Plan subscriptions. Remote providers требуют `DNOSCANNER_AGENTS__ALLOW_TARGET_DATA=true`; API key передаётся как SecretStr. Официальные subscription endpoints: [Kimi Code](https://www.kimi.com/code/docs/en/) и [GLM Coding Plan](https://docs.bigmodel.cn/cn/coding-plan/tool/others). OpenRouter использует [OpenAI-compatible API](https://openrouter.ai/docs/guides/features/compatibility).
 
@@ -571,6 +573,15 @@ Browser Service владеет isolated contexts `anonymous/user_a/user_b/admin`
 
 ```bash
 dnoscanner --workspace <workspace-id> --engagement <engagement-id> browser capture https://example.com/account --budget <budget-id> --role user_a --trace --wait
+```
+
+Browser adapter отключён по умолчанию. Production capture запускается через `SandboxProvider` с pinned browser image, scoped egress и vault-based request secrets; Dockerfile находится в `deploy/browser/Dockerfile`. Host Playwright требует явного `DNOSCANNER_BROWSER__MODE=host` и предназначен для development. Интерактивная registration использует host/dev profile до появления durable sandbox browser-session protocol.
+
+```bash
+export DNOSCANNER_BROWSER__ENABLED=true
+export DNOSCANNER_BROWSER__MODE=sandbox
+export DNOSCANNER_BROWSER__BACKEND=docker
+export DNOSCANNER_BROWSER__IMAGE_DIGEST=sha256:<built-browser-image-id>
 ```
 
 Session Broker поддерживает:
@@ -979,6 +990,8 @@ dnoscanner workspace import ./client-x.gbws
 
 Любая команда принимает `--workspace` и `--engagement`; environment variable лишь задаёт default. Remote profile отображает workspace на server-side namespace и RBAC.
 
+Remote management реализован через FastAPI с workspace grants, ролями viewer/operator/worker/admin и проверкой доступа до DB/Temporal calls. OIDC adapter использует PyJWT/JWKS, issuer/audience/expiry и typed `dnoscanner_grants`. mTLS поддерживает TLS 1.3, client CA, `CERT_REQUIRED` и optional CRL. Доступны watch/control и worker enrollment/heartbeat routes. Запуск: `dnoscanner worker serve --host <address> --port 8443 --certificate <cert> --private-key <key> --certificate-authority <ca>` с `DNOSCANNER_OIDC__JWKS_URL`, `DNOSCANNER_OIDC__ISSUER` и `DNOSCANNER_OIDC__AUDIENCE`.
+
 ### Ручной инструментарий пентестера
 
 Помимо autonomous loop:
@@ -1011,7 +1024,7 @@ Caido integration:
 1. Inline chain `Agent → Caido → DnoScanner egress/recorder → Target`.
 2. Дополнительный Caido backend plugin для IDs, findings и control actions.
 
-Реализованный адаптер направляет HTTP replay через `DNOSCANNER_CAIDO__PROXY_URL`, добавляет `X-DnoScanner-Action-ID`/`X-DnoScanner-Engagement-ID` и сохраняет `proxy_chain` в traffic events. GraphQL adapter проверяет подключение через `viewer` и экспортирует только confirmed findings с deterministic dedupe key, без raw evidence. PAT передаётся через `DNOSCANNER_CAIDO__TOKEN` и маскируется в настройках.
+Реализованный адаптер направляет HTTP replay через `DNOSCANNER_CAIDO__PROXY_URL`, добавляет `X-DnoScanner-Action-ID`/`X-DnoScanner-Engagement-ID` и сохраняет `proxy_chain` в traffic events. Connection provenance отдельно записывает resolved target и фактический connected endpoint, включая Caido host/port и transformations. GraphQL adapter проверяет подключение через `viewer` при наличии local access token либо через GraphQL introspection без него, поддерживает `loginAsGuest` и temporary project selection для headless integration. Экспортируются только confirmed findings с deterministic dedupe key, без raw evidence. PAT передаётся через `DNOSCANNER_CAIDO__TOKEN` и маскируется в настройках.
 
 ```bash
 export DNOSCANNER_CAIDO__ENABLED=true
@@ -1025,6 +1038,26 @@ dnoscanner --workspace <workspace-id> --engagement <engagement-id> caido finding
 Caido может работать на сервере; локальный клиент подключается через SSH tunnel.
 
 ## 16. Дополнительные обязательные контуры
+
+Implementation matrix обновляется только по автоматизированным проверкам:
+
+| Контур | Статус | Проверяемый срез |
+|---|---|---|
+| Execution ledger, budgets, ROE, target drift | implemented | durable state, unknown outcome, budget conservation, stale evidence |
+| OOB callbacks | implemented | реальные HTTP, DNS и SMTP listeners, correlation, limits, idempotency и evidence |
+| Model capability matrix/probes | implemented | versioned matrix, `model doctor --probe`, typed provider failures |
+| Extension provenance/publication | implemented | pinned digest, schema/static checks SPI, sandbox/canary, rollback |
+| Protocol SPI | implemented | реальные HTTP/2 и WebSocket handshake, SSE limits, общий replay/evidence flow |
+| SourceProvider/Code Intelligence | implemented | read-only snapshots, symbols, routes, callgraph, локальный dataflow и ACL queries |
+| SARIF/HAR export | implemented | SARIF 2.1.0 и HAR 1.2 из immutable HTTP evidence |
+| Request editor/replay | implemented | templates, secret references, `replay --protocol`, approvals и noise limits |
+| Intercept/modify/forward и traffic annotations | implemented | held/edit/forward/drop, immutable templates, idempotency и trusted observations |
+| Retention/archive lifecycle/cleanup ledger | implemented | role TTL, protected evidence, shared-content guard, crash recovery и cleanup audit |
+| Backup/restore drills | implemented | encrypted workspace backup, active-writer snapshot, clean PostgreSQL/artifact restore и Temporal continuation |
+| RBAC/OIDC/mTLS/tenant isolation | implemented | management API, workspace grants, cross-access denial |
+| Remote worker lifecycle | implemented | enrollment, capabilities, heartbeat, drain/offline |
+| Outbox dead-letter/recovery | implemented | claim ownership, inspection/replay, poison-event faults |
+| Knowledge provenance/disclosure | implemented | namespaces, citations, ACL и poisoned-document checks |
 
 - Execution ledger и `unknown_outcome` для side-effecting actions;
 - OOB DNS/HTTP/email callbacks с correlation IDs;

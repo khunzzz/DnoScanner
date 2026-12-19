@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import logging
 
+import pytest
+
 from dnoscanner.contracts.context import ContextOptimization, LLMCallTelemetry
 from dnoscanner.domain.common import Fingerprint
 from dnoscanner.telemetry import CoreMetrics, JsonLogFormatter, redact_text, redact_value
@@ -64,3 +66,12 @@ def test_metrics_use_noop_provider_by_default() -> None:
             shadow=True,
         )
     )
+
+
+def test_otlp_metrics_are_opt_in_and_reject_credential_urls() -> None:
+    from dnoscanner.infrastructure.telemetry import configure_metrics
+    from dnoscanner.settings import TelemetrySettings
+
+    assert configure_metrics(TelemetrySettings()) is None
+    with pytest.raises(ValueError, match="without credentials"):
+        configure_metrics(TelemetrySettings(metrics_endpoint="http://user:private@localhost:4318"))

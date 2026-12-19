@@ -5,18 +5,19 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
-import psycopg
+from psycopg_pool import AsyncConnectionPool
 
 from dnoscanner.domain.engagement import Origin
 from dnoscanner.domain.ids import ActionId, EngagementId, WorkspaceId
 from dnoscanner.domain.noise import NoiseLimit
+from dnoscanner.infrastructure.postgres.pool import PostgresConnectionSource
 
 from .memory import RequestLimitExceeded
 
 
 class PostgresRequestGate:
-    def __init__(self, dsn: str) -> None:
-        self._dsn = dsn
+    def __init__(self, dsn: str, *, pool: AsyncConnectionPool | None = None) -> None:
+        self._connections = PostgresConnectionSource(dsn, pool)
 
     @asynccontextmanager
     async def acquire(
@@ -48,7 +49,7 @@ class PostgresRequestGate:
     ) -> None:
         if status_code not in {429, 503}:
             return
-        async with await psycopg.AsyncConnection.connect(self._dsn) as connection:
+        async with self._connections.connect() as connection:
             await connection.execute(
                 """
                 UPDATE request_gate_totals
@@ -67,7 +68,7 @@ class PostgresRequestGate:
         limit: NoiseLimit,
     ) -> tuple[bool, float]:
         now = datetime.now(UTC)
-        async with await psycopg.AsyncConnection.connect(self._dsn) as connection:
+        async with self._connections.connect() as connection:
             await connection.execute("DELETE FROM request_gates WHERE expires_at <= %s", (now,))
             cursor = await connection.execute(
                 "SELECT expires_at FROM request_gates WHERE engagement_id = %s AND action_id = %s",
@@ -90,7 +91,8 @@ class PostgresRequestGate:
                 (engagement_id, origin.key),
             )
             total = await cursor.fetchone()
-            assert total is not None
+            if total is None:
+                raise RuntimeError("Request gate total is missing after initialization")
             cursor = await connection.execute(
                 """
                 SELECT COUNT(*), MIN(expires_at) FROM request_gates
@@ -99,7 +101,8 @@ class PostgresRequestGate:
                 (engagement_id, origin.key),
             )
             active = await cursor.fetchone()
-            assert active is not None
+            if active is None:
+                raise RuntimeError("Request gate aggregate query returned no row")
             if active[0] >= limit.max_concurrency:
                 wait = max(0.01, (active[1] - now).total_seconds())
                 return False, wait
@@ -132,7 +135,7 @@ class PostgresRequestGate:
         return True, max(0.0, (start - now).total_seconds())
 
     async def _release(self, engagement_id: EngagementId, action_id: ActionId) -> None:
-        async with await psycopg.AsyncConnection.connect(self._dsn) as connection:
+        async with self._connections.connect() as connection:
             await connection.execute(
                 "DELETE FROM request_gates WHERE engagement_id = %s AND action_id = %s",
                 (engagement_id, action_id),

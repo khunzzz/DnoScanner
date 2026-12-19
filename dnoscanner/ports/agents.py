@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -41,13 +42,21 @@ class PlanningContext(BaseModel):
     observations: tuple[ObservationView, ...] = ()
     artifact_slices: tuple[ArtifactSlice, ...] = ()
     sections: tuple[ContextSection, ...] = ()
-    compiler_version: str = "context-v2"
+    compiler_version: str = "context-v3"
     prompt_version: str = "planner-v1"
     context_hash: Fingerprint | None = None
     token_estimate: int = Field(0, ge=0)
 
     def render_prompt(self) -> str:
         return "\n\n".join(f"## {section.name}\n{section.content_json}" for section in self.sections)
+
+
+class PlannerFailureKind(StrEnum):
+    UNAVAILABLE = "unavailable"
+    TIMEOUT = "timeout"
+    SCHEMA_INVALID = "schema_invalid"
+    EMPTY = "empty"
+    POLICY_REJECTED = "policy_rejected"
 
 
 class PlannerProposal(BaseModel):
@@ -58,6 +67,7 @@ class PlannerProposal(BaseModel):
     completion_requested: bool = False
     model_id: str = "unknown"
     telemetry: LLMCallTelemetry | None = None
+    failure: PlannerFailureKind | None = None
 
 
 class AgentRuntime(Protocol):

@@ -4,6 +4,7 @@ from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from dnoscanner.contracts.traffic import ConnectionKind, EndpointEvidence
 from dnoscanner.ports.execution import ResolvedEndpoint
 
 
@@ -16,6 +17,14 @@ class HttpRequestData(BaseModel):
     body: bytes = b""
 
 
+class HttpConnectionMetadata(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    connected: EndpointEvidence
+    kind: ConnectionKind
+    transformations: tuple[str, ...] = ()
+
+
 class HttpResponseData(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -25,6 +34,7 @@ class HttpResponseData(BaseModel):
     headers: tuple[tuple[str, str], ...] = ()
     body: bytes
     duration_ms: int = Field(ge=0)
+    connection: HttpConnectionMetadata | None = None
 
 
 class HttpTransport(Protocol):

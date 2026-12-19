@@ -9,17 +9,25 @@ from dnoscanner.domain.budget import BudgetAccount
 from dnoscanner.domain.business import DomainPack
 from dnoscanner.domain.coverage import CoverageRecord
 from dnoscanner.domain.engagement import Engagement, Workspace
-from dnoscanner.domain.evidence import ArtifactRef, Evidence
+from dnoscanner.domain.evidence import Evidence
 from dnoscanner.domain.execution import Action, Intent, Observation
 from dnoscanner.domain.finding import Finding
 from dnoscanner.domain.hypothesis import Hypothesis
 from dnoscanner.domain.identity import TestIdentity
 from dnoscanner.domain.knowledge import KnowledgeDocument, KnowledgeSource
+from dnoscanner.domain.lifecycle import CleanupRecord
+from dnoscanner.domain.manual import InterceptedRequest
+from dnoscanner.domain.oob import OOBInteraction
 from dnoscanner.domain.planning import PlanningState
 from dnoscanner.domain.policy import ApprovalRequest
+from dnoscanner.domain.publication import ExtensionPublication
+from dnoscanner.domain.source import SourceSnapshot
+from dnoscanner.domain.traffic import TrafficAnnotation
 from dnoscanner.domain.verification import VerificationRun
+from dnoscanner.domain.worker import WorkerRegistration
 from dnoscanner.ports.repositories import (
     AggregateRepository,
+    ArtifactRepository,
     EventLog,
     ExecutionRepository,
     GraphRepository,
@@ -51,13 +59,20 @@ class UnitOfWork(Protocol):
     planning: AggregateRepository[PlanningState]
     actions: RecordRepository[Action]
     observations: AggregateRepository[Observation]
-    artifacts: RecordRepository[ArtifactRef]
+    artifacts: ArtifactRepository
     evidence: AggregateRepository[Evidence]
+    cleanups: AggregateRepository[CleanupRecord]
+    intercepts: AggregateRepository[InterceptedRequest]
     request_templates: RequestTemplateRepository
     traffic: TrafficRepository
+    traffic_annotations: AggregateRepository[TrafficAnnotation]
     imports: ImportRepository
     web_imports: AggregateRepository[WebImportReceipt]
     graphs: GraphRepository
+    publications: AggregateRepository[ExtensionPublication]
+    source_snapshots: AggregateRepository[SourceSnapshot]
+    oob_interactions: AggregateRepository[OOBInteraction]
+    workers: AggregateRepository[WorkerRegistration]
     events: EventLog
 
     async def __aenter__(self) -> Self: ...

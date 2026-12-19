@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
+import psycopg
 import pytest
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 
 from dnoscanner.domain.engagement import Origin, Scope
 from dnoscanner.domain.ids import AssetId, EngagementId, EvidenceId, WorkspaceId, new_id
@@ -44,3 +49,20 @@ def scope(now: datetime) -> Scope:
         networks=(ipaddress.ip_network("192.0.2.0/24"),),
         expires_at=now + timedelta(days=1),
     )
+
+
+@pytest.fixture
+def test_database_dsn() -> str:
+    base_dsn = os.getenv(
+        "DNOSCANNER_TEST_DATABASE_DSN",
+        "postgresql://dnoscanner:dnoscanner@127.0.0.1:55433/dnoscanner",
+    )
+    database = f"dnoscanner_test_{uuid4().hex}"
+    with psycopg.connect(base_dsn, autocommit=True) as connection:
+        connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
+    test_dsn = make_conninfo(base_dsn, dbname=database)
+    try:
+        yield test_dsn
+    finally:
+        with psycopg.connect(base_dsn, autocommit=True) as connection:
+            connection.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(database)))

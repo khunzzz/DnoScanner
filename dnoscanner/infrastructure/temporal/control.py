@@ -3,8 +3,22 @@ from __future__ import annotations
 from temporalio.client import Client
 
 from dnoscanner.contracts.workflows import AutonomousControl
-from dnoscanner.domain.ids import EngagementId
+from dnoscanner.domain.ids import EngagementId, WorkspaceId
 from dnoscanner.infrastructure.temporal.autonomous import AutonomousWorkflow
+
+
+class TemporalAutonomousControlGateway:
+    def __init__(self, client: Client) -> None:
+        self._client = client
+
+    async def control(
+        self,
+        workspace_id: WorkspaceId,
+        engagement_id: EngagementId,
+        operation: AutonomousControl,
+    ) -> str:
+        del workspace_id
+        return await TemporalWatchControl(self._client, engagement_id)(operation)
 
 
 class TemporalWatchControl:

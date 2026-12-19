@@ -110,7 +110,7 @@ class DockerEgressManager:
                 "--pids-limit",
                 "64",
                 "--tmpfs",
-                "/tmp:rw,noexec,nosuid,size=16m",
+                "/tmp:rw,noexec,nosuid,size=16m",  # noqa: S108
                 "--mount",
                 f"type=bind,source={config_path},target=/etc/egress/config.json,readonly=true",
                 "--mount",
@@ -146,11 +146,9 @@ class DockerEgressManager:
     async def records(self, setup: EgressSetup) -> tuple[NetworkRequestRecord, ...]:
         if not setup.audit.exists():
             return ()
-        records = []
-        for line in setup.audit.read_text().splitlines():
-            if line:
-                records.append(NetworkRequestRecord.model_validate_json(line))
-        return tuple(records)
+        return tuple(
+            NetworkRequestRecord.model_validate_json(line) for line in setup.audit.read_text().splitlines() if line
+        )
 
     async def _ensure_egress_network(self) -> None:
         inspect = await self._execute("network", "inspect", self._egress_network)

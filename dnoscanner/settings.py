@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .config import ProviderConfig
 from .contracts.mailbox import MailboxKind
+from .contracts.sandbox import SandboxBackend
 
 
 class DatabaseSettings(BaseModel):
@@ -46,6 +48,42 @@ class MailboxSettings(BaseModel):
     email_domain: str = "test.local"
 
 
+class BrowserMode(StrEnum):
+    SANDBOX = "sandbox"
+    HOST = "host"
+
+
+class BrowserSettings(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: bool = False
+    mode: BrowserMode = BrowserMode.SANDBOX
+    backend: SandboxBackend = SandboxBackend.GVISOR
+    image_digest: str = ""
+
+    @model_validator(mode="after")
+    def validate_image(self) -> BrowserSettings:
+        if self.enabled and self.mode == BrowserMode.SANDBOX and not self.image_digest:
+            raise ValueError("Sandboxed browser requires a pinned image digest")
+        return self
+
+
+class TelemetrySettings(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    metrics_endpoint: str | None = None
+    service_name: str = "dnoscanner"
+    export_interval_ms: int = Field(10_000, ge=100, le=300_000)
+
+
+class OIDCSettings(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    jwks_url: str = ""
+    issuer: str = ""
+    audience: str = "dnoscanner"
+
+
 class CoreSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="DNOSCANNER_",
@@ -59,6 +97,9 @@ class CoreSettings(BaseSettings):
     agents: ProviderConfig = ProviderConfig()
     caido: CaidoSettings = CaidoSettings()
     mailbox: MailboxSettings = MailboxSettings()
+    browser: BrowserSettings = BrowserSettings()
+    telemetry: TelemetrySettings = TelemetrySettings()
+    oidc: OIDCSettings = OIDCSettings()
     artifact_root: Path = Path("runs/artifacts")
     vault_root: Path = Path("runs/vault")
     har_max_bytes: int = Field(20_000_000, ge=1, le=100_000_000)

@@ -13,7 +13,7 @@ class RegistrationSelectors(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     email: str = "input[type=email]"
-    password: str = "input[type=password]"
+    password: str = "input[type=password]"  # noqa: S105
     submit: str = "button[type=submit]"
     otp: str = "input[name=otp]"
     success: str = ""

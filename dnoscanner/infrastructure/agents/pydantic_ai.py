@@ -4,7 +4,7 @@ import time
 from typing import Any
 from uuid import UUID
 
-from openai import APIError
+from openai import APIError, APITimeoutError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic_ai import Agent, UnexpectedModelBehavior
 from pydantic_ai.exceptions import ModelHTTPError
@@ -18,7 +18,7 @@ from dnoscanner.domain.errors import InvariantViolation
 from dnoscanner.domain.execution import ActionSpec, Intent
 from dnoscanner.domain.hypothesis import Hypothesis
 from dnoscanner.domain.ids import AssetId, ObservationId
-from dnoscanner.ports.agents import PlannerProposal, PlanningContext
+from dnoscanner.ports.agents import PlannerFailureKind, PlannerProposal, PlanningContext
 from dnoscanner.ports.clock import Clock
 
 INSTRUCTIONS = """You propose authorized security research actions.
@@ -115,11 +115,24 @@ class PydanticAIPlanner:
                     )
                 }
             )
-        except (UnexpectedModelBehavior, ModelHTTPError, APIError, ValidationError, InvariantViolation, ValueError):
-            return PlannerProposal(
-                model_id=self._model_id,
-                telemetry=self._telemetry(context, "validation_failed", started),
-            )
+        except APITimeoutError:
+            return self._failure(context, PlannerFailureKind.TIMEOUT, started)
+        except (ModelHTTPError, APIError):
+            return self._failure(context, PlannerFailureKind.UNAVAILABLE, started)
+        except (UnexpectedModelBehavior, ValidationError, InvariantViolation, ValueError):
+            return self._failure(context, PlannerFailureKind.SCHEMA_INVALID, started)
+
+    def _failure(
+        self,
+        context: PlanningContext,
+        kind: PlannerFailureKind,
+        started: float,
+    ) -> PlannerProposal:
+        return PlannerProposal(
+            model_id=self._model_id,
+            telemetry=self._telemetry(context, kind.value, started),
+            failure=kind,
+        )
 
     def _convert(self, value: ModelProposal, context: PlanningContext) -> PlannerProposal:
         known_assets = {item for hypothesis in context.hypotheses for item in hypothesis.asset_ids}
@@ -196,7 +209,8 @@ class PydanticAIPlanner:
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
     ) -> LLMCallTelemetry:
-        assert context.context_hash is not None
+        if context.context_hash is None:
+            raise InvariantViolation("Telemetry requires a compiled context hash")
         return LLMCallTelemetry(
             model_id=self._model_id,
             state_hash=context.state_hash,

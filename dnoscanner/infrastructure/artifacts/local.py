@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import os
 from datetime import datetime
 from pathlib import Path
@@ -46,6 +47,43 @@ class LocalArtifactStore:
     async def get(self, artifact: ArtifactRef) -> bytes:
         return await asyncio.to_thread(self._read_verified, artifact)
 
+    async def read_range(self, artifact: ArtifactRef, *, offset: int, limit: int) -> bytes:
+        return await asyncio.to_thread(self._read_range_verified, artifact, offset, limit)
+
+    async def delete(self, artifact: ArtifactRef) -> None:
+        await asyncio.to_thread(self._delete, artifact)
+
+    def _delete(self, artifact: ArtifactRef) -> None:
+        path = self._path(artifact.sha256)
+        try:
+            path.unlink(missing_ok=True)
+            if path.parent.exists():
+                descriptor = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+        except OSError as exc:
+            raise ArtifactIntegrityError(f"Cannot delete artifact {artifact.id}: {exc}") from exc
+
+    def _read_range_verified(self, artifact: ArtifactRef, offset: int, limit: int) -> bytes:
+        if offset < 0 or limit < 1 or offset > artifact.size:
+            raise ValueError("Invalid artifact byte range")
+        path = self._path(artifact.sha256)
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with path.open("rb") as stream:
+                while chunk := stream.read(1024 * 1024):
+                    digest.update(chunk)
+                    size += len(chunk)
+                if size != artifact.size or digest.hexdigest() != artifact.sha256.value:
+                    raise ArtifactIntegrityError(f"Artifact {artifact.id} failed integrity verification")
+                stream.seek(offset)
+                return stream.read(min(limit, artifact.size - offset))
+        except OSError as exc:
+            raise ArtifactIntegrityError(f"Cannot read artifact {artifact.id}: {exc}") from exc
+
     def _path(self, fingerprint: Fingerprint) -> Path:
         return self._root / fingerprint.value[:2] / fingerprint.value
 
@@ -58,7 +96,7 @@ class LocalArtifactStore:
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.chmod(temporary, 0o600)
+            temporary.chmod(0o600)
             with contextlib.suppress(FileExistsError):
                 os.link(temporary, path)
         finally:

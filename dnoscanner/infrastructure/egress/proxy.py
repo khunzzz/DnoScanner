@@ -184,9 +184,9 @@ class Proxy:
 
 
 async def main(config_path: Path, audit_path: Path) -> None:
-    config = json.loads(config_path.read_text())
+    config = json.loads(await asyncio.to_thread(config_path.read_text))
     proxy = Proxy(config, audit_path)
-    server = await asyncio.start_server(proxy.client, "0.0.0.0", 3128)
+    server = await asyncio.start_server(proxy.client, "0.0.0.0", 3128)  # noqa: S104
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, server.close)

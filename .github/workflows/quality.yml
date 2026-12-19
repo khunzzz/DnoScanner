@@ -1,0 +1,146 @@
+name: quality
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      docker:
+        description: Run Docker/gVisor-independent sandbox tests
+        type: boolean
+        default: false
+      browser:
+        description: Run Playwright Chromium tests
+        type: boolean
+        default: false
+      firecracker:
+        description: Run Firecracker tests on the prepared self-hosted runner
+        type: boolean
+        default: false
+      caido:
+        description: Run the real Caido server integration test
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --extra dev --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+      - run: uv audit --locked
+
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --extra dev --locked
+      - run: uv run pytest -m "not integration and not benchmark" --cov --cov-report=xml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unit-coverage
+          path: coverage.xml
+
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --extra dev --locked
+      - run: uv run pytest -m benchmark --benchmark-json=benchmark.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: benchmark.json
+
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+        env:
+          POSTGRES_USER: dnoscanner
+          POSTGRES_PASSWORD: dnoscanner
+          POSTGRES_DB: dnoscanner
+        ports:
+          - 55433:5432
+        options: >-
+          --health-cmd="pg_isready -U dnoscanner -d dnoscanner"
+          --health-interval=2s
+          --health-timeout=2s
+          --health-retries=30
+    env:
+      DNOSCANNER_TEST_DATABASE_DSN: postgresql://dnoscanner:dnoscanner@127.0.0.1:55433/dnoscanner
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --extra dev --locked
+      - run: uv run pytest -m "integration and not docker and not gvisor and not firecracker and not browser and not caido"
+
+  docker:
+    if: inputs.docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --extra dev --locked
+      - run: echo "DNOSCANNER_BROWSER_TEST_IMAGE=$(docker build --quiet --file deploy/browser/Dockerfile deploy/browser)" >> "$GITHUB_ENV"
+      - run: uv run pytest -m "docker and not gvisor"
+
+  browser:
+    if: inputs.browser
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --extra dev --locked
+      - run: uv run playwright install --with-deps chromium
+      - run: echo "DNOSCANNER_BROWSER_TEST_IMAGE=$(docker build --quiet --file deploy/browser/Dockerfile deploy/browser)" >> "$GITHUB_ENV"
+      - run: uv run pytest -m browser
+
+  caido:
+    if: inputs.caido
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --extra dev --locked
+      - run: mkdir -p .tmp/caido && curl -fsSL https://caido.download/releases/v0.60.1/caido-cli-v0.60.1-linux-x86_64.tar.gz -o .tmp/caido/caido.tar.gz && tar -xzf .tmp/caido/caido.tar.gz -C .tmp/caido
+      - run: uv run pytest -m caido
+        env:
+          DNOSCANNER_CAIDO_TEST_BINARY: ${{ github.workspace }}/.tmp/caido/caido-cli
+
+  firecracker:
+    if: inputs.firecracker
+    runs-on: [self-hosted, linux, x64]
+    env:
+      DNOSCANNER_FIRECRACKER_TEST_ROOT: ${{ vars.DNOSCANNER_FIRECRACKER_TEST_ROOT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --extra dev --locked
+      - run: uv run pytest -m firecracker

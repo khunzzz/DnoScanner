@@ -11,7 +11,7 @@ from dnoscanner.contracts.browser import BrowserCaptureRequest
 from dnoscanner.domain.engagement import Origin, Scope
 from dnoscanner.infrastructure.browser.playwright import PlaywrightBrowserEngine
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.browser]
 
 
 class BrowserLabHandler(BaseHTTPRequestHandler):
@@ -56,6 +56,7 @@ async def test_playwright_capture_is_scoped_and_collects_evidence() -> None:
         )
         capture = await PlaywrightBrowserEngine().capture(
             BrowserCaptureRequest(
+                workspace_id=uuid4(),
                 engagement_id=uuid4(),
                 url=f"{origin.key}/account",
                 role="user_a",

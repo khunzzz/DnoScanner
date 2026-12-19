@@ -145,6 +145,8 @@ class FirecrackerSandboxProvider:
             if process is not None and process.returncode is None:
                 process.kill()
                 await process.wait()
+            if not isinstance(exc, Exception):
+                raise
             return SandboxResult(
                 status=SandboxStatus.UNKNOWN,
                 receipt=f"firecracker-{task.id}",
@@ -189,7 +191,7 @@ class FirecrackerSandboxProvider:
 
     async def _wait_for_api(self, path: Path) -> None:
         for _ in range(100):
-            if path.exists():
+            if await asyncio.to_thread(path.exists):
                 try:
                     await asyncio.to_thread(self._api, path, "GET", "/machine-config", None)
                     return
@@ -231,7 +233,7 @@ class FirecrackerSandboxProvider:
         self._api(api_socket, "PUT", "/vsock", {"guest_cid": 3, "uds_path": str(vsock)})
         self._api(api_socket, "PUT", "/actions", {"action_type": "InstanceStart"})
 
-    async def _call_guest(self, path: Path, request: dict[str, object], timeout: float) -> bytes:
+    async def _call_guest(self, path: Path, request: dict[str, object], timeout_seconds: float) -> bytes:
         async def call() -> bytes:
             while True:
                 try:
@@ -254,7 +256,7 @@ class FirecrackerSandboxProvider:
                 raise SandboxError("Guest response exceeds protocol limits")
             return await reader.readexactly(size)
 
-        return await asyncio.wait_for(call(), timeout=timeout)
+        return await asyncio.wait_for(call(), timeout=timeout_seconds)
 
     @staticmethod
     def _api(path: Path, method: str, endpoint: str, payload: object) -> None:

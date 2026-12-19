@@ -37,7 +37,7 @@ class FirecrackerImageBuilder:
             archive = directory / "rootfs.tar"
             await self._command(self._executable, "export", "--output", str(archive), container)
             with tarfile.open(archive) as stream:
-                stream.extractall(root, filter=lambda member, path: self._member(member, root))
+                stream.extractall(root, filter=lambda member, path: self._member(member, root))  # noqa: S202
             agent = directory / "dnoscanner-agent"
             environment = dict(os.environ, CGO_ENABLED="0")
             await self._command(

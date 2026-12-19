@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from dnoscanner.contracts.mailbox import MailboxKind
-from dnoscanner.settings import CoreSettings
+from dnoscanner.settings import BrowserMode, BrowserSettings, CoreSettings
 
 
 def test_settings_read_nested_environment_and_mask_secrets(
@@ -38,3 +38,14 @@ def test_settings_reject_unknown_explicit_keys() -> None:
 def test_mailbox_kind_is_a_closed_enum() -> None:
     with pytest.raises(ValidationError):
         CoreSettings(mailbox={"kind": "unknown"})
+
+
+def test_browser_sandbox_requires_pinned_image_and_host_is_explicit() -> None:
+    with pytest.raises(ValidationError, match="pinned image"):
+        BrowserSettings(enabled=True)
+
+    host = BrowserSettings(enabled=True, mode=BrowserMode.HOST)
+    sandbox = BrowserSettings(enabled=True, image_digest="sha256:" + "a" * 64)
+
+    assert host.mode is BrowserMode.HOST
+    assert sandbox.mode is BrowserMode.SANDBOX

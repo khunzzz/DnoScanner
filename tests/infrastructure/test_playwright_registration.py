@@ -11,7 +11,7 @@ from dnoscanner.contracts.registration import RegistrationRequest, RegistrationS
 from dnoscanner.domain.engagement import Origin, Scope
 from dnoscanner.infrastructure.browser.playwright import PlaywrightBrowserEngine
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.browser]
 
 
 class RegistrationHandler(BaseHTTPRequestHandler):

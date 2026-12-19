@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from dnoscanner.application.context import CompiledContext, ContextCompiler
-from dnoscanner.application.errors import AggregateNotFound
+from dnoscanner.application.errors import AggregateNotFound, OptimisticConcurrencyError
 from dnoscanner.application.unit_of_work import UnitOfWork
 from dnoscanner.contracts.context import ContextOptimization, LLMCallTelemetry
 from dnoscanner.contracts.events import EventEnvelope
@@ -17,6 +18,7 @@ from dnoscanner.domain.coverage import CoverageRecord
 from dnoscanner.domain.engagement import Engagement, EngagementState, Origin
 from dnoscanner.domain.errors import InvariantViolation
 from dnoscanner.domain.execution import Intent, IntentState
+from dnoscanner.domain.graphs import DomainGraph
 from dnoscanner.domain.hypothesis import Hypothesis, NegativeResult
 from dnoscanner.domain.ids import BudgetId, EngagementId, EvidenceId, GoalId, IntentId, PlanningId, WorkspaceId
 from dnoscanner.domain.planning import (
@@ -29,7 +31,7 @@ from dnoscanner.domain.planning import (
     RecoveryDecision,
 )
 from dnoscanner.domain.policy import DecisionKind, PolicyEngine
-from dnoscanner.ports.agents import AgentRuntime, PlannerProposal
+from dnoscanner.ports.agents import AgentRuntime, PlannerFailureKind, PlannerProposal
 from dnoscanner.ports.artifacts import ArtifactStore
 from dnoscanner.ports.clock import Clock
 from dnoscanner.telemetry import CoreMetrics
@@ -49,6 +51,21 @@ class PlanningSignals(BaseModel):
     force: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class _RoundSnapshot:
+    engagement: Engagement
+    state: PlanningState
+    is_new: bool
+    coverage: tuple[CoverageRecord, ...]
+    hypotheses: tuple[Hypothesis, ...]
+    intents: tuple[Intent, ...]
+    graphs: tuple[DomainGraph, ...]
+    budget: BudgetAccount | None
+    signals: PlanningSignals
+    input_signals: PlanningSignals
+    compiled: CompiledContext
+
+
 class PlanningResult(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -63,6 +80,7 @@ class PlanningResult(BaseModel):
     proposal_hypotheses: int = Field(0, ge=0)
     proposal_intents: int = Field(0, ge=0)
     optimization: ContextOptimization | None = None
+    planner_failure: PlannerFailureKind | None = None
 
 
 class PlanningService:
@@ -135,200 +153,274 @@ class PlanningService:
         actor: str,
         correlation_id: UUID,
     ) -> PlanningResult:
-        signals = signals or PlanningSignals()
-        now = self._clock.now()
+        input_signals = signals or PlanningSignals()
+        snapshot = await self._load_snapshot(workspace_id, engagement_id, budget_id, input_signals)
+        decision = self._evaluate(
+            snapshot.engagement,
+            {proof.goal_id: proof.evidence_ids for proof in snapshot.state.goal_proofs},
+            snapshot.coverage,
+            snapshot.budget,
+            snapshot.signals,
+            completion_requested=False,
+        )
+        if snapshot.engagement.state != EngagementState.RUNNING:
+            return self._inactive_result(snapshot)
+        if decision.status == CompletionStatus.COMPLETED:
+            return self._early_result(snapshot, decision)
+        if not snapshot.signals.force and not snapshot.state.should_plan(snapshot.compiled.state_hash):
+            return self._early_result(snapshot, decision)
+        if decision.status in {
+            CompletionStatus.BLOCKED,
+            CompletionStatus.DEGRADED,
+            CompletionStatus.BUDGET_EXHAUSTED,
+            CompletionStatus.ABORTED,
+        }:
+            recovery = self._recover(snapshot.coverage, snapshot.signals, snapshot.state.no_progress_rounds)
+            return self._early_result(snapshot, decision, recovery)
+
+        proposal = await self._agents.plan(snapshot.compiled.context)
+        if (
+            proposal.failure is None
+            and not proposal.hypotheses
+            and not proposal.intents
+            and not proposal.completion_requested
+        ):
+            proposal = proposal.model_copy(update={"failure": PlannerFailureKind.EMPTY})
         async with self._uow_factory() as uow:
-            engagement = await uow.engagements.get(workspace_id, engagement_id)
-            if engagement is None:
-                raise AggregateNotFound("engagement", engagement_id)
-            if engagement.state != EngagementState.RUNNING:
-                decision = CompletionDecision(CompletionStatus.ABORTED, "Engagement is not running")
-                return PlanningResult(
-                    decision=decision,
-                    recovery=None,
-                    planner_called=False,
-                    accepted_intent_ids=(),
-                    duplicate_count=0,
-                    state_hash=Fingerprint.create("planning.inactive", {"state": engagement.state.value}),
-                )
-
-            states = await uow.planning.list(workspace_id, engagement_id)
-            if len(states) > 1:
-                raise InvariantViolation("Engagement must have only one planning state")
-            state = states[0] if states else PlanningState.create(engagement_id, created_at=now)
-            is_new = not states
-            coverage = await uow.coverage.list(workspace_id, engagement_id)
-            hypotheses = await uow.hypotheses.list(workspace_id, engagement_id)
-            intents = await uow.intents.list(workspace_id, engagement_id)
-            signals = self._with_execution_signals(intents, signals)
-            graphs = await uow.graphs.list(workspace_id, engagement_id)
-            budget = await self._budget(uow, workspace_id, engagement_id, budget_id)
-            goal_proofs = {proof.goal_id: proof.evidence_ids for proof in state.goal_proofs}
-            compiled = await self._context_compiler.compile(
-                uow,
-                engagement,
-                state,
-                coverage=coverage,
-                hypotheses=hypotheses,
-                intents=intents,
-                graphs=graphs,
-                budget=budget,
-                negative_history=signals.negative_history,
-                pivot_reasons=state.pivot_reasons(),
-            )
-            evidence_hash = compiled.evidence_hash
-            state_hash = compiled.state_hash
-            decision = self._evaluate(
-                engagement,
-                goal_proofs,
-                coverage,
-                budget,
-                signals,
-                completion_requested=False,
-            )
-            if decision.status == CompletionStatus.COMPLETED:
-                return PlanningResult(
-                    decision=decision,
-                    recovery=None,
-                    planner_called=False,
-                    accepted_intent_ids=(),
-                    duplicate_count=0,
-                    state_hash=state_hash,
-                )
-            if not signals.force and not state.should_plan(state_hash):
-                return PlanningResult(
-                    decision=decision,
-                    recovery=None,
-                    planner_called=False,
-                    accepted_intent_ids=(),
-                    duplicate_count=0,
-                    state_hash=state_hash,
-                )
-            if decision.status in {
-                CompletionStatus.BLOCKED,
-                CompletionStatus.DEGRADED,
-                CompletionStatus.BUDGET_EXHAUSTED,
-                CompletionStatus.ABORTED,
-            }:
-                recovery: RecoveryDecision | None = self._recover(coverage, signals, state.no_progress_rounds)
-                return PlanningResult(
-                    decision=decision,
-                    recovery=recovery,
-                    planner_called=False,
-                    accepted_intent_ids=(),
-                    duplicate_count=0,
-                    state_hash=state_hash,
-                )
-
-            proposal = await self._agents.plan(compiled.context)
+            current = await self._read_snapshot(uow, workspace_id, engagement_id, budget_id, input_signals)
+            self._assert_current(snapshot, current)
             if self._shadow_mode:
                 return await self._shadow_result(
                     uow,
                     workspace_id,
-                    engagement,
-                    goal_proofs,
-                    coverage,
-                    budget,
-                    signals,
-                    state,
-                    state_hash,
-                    compiled,
+                    current.engagement,
+                    {proof.goal_id: proof.evidence_ids for proof in current.state.goal_proofs},
+                    current.coverage,
+                    current.budget,
+                    current.signals,
+                    current.state,
+                    current.compiled.state_hash,
+                    current.compiled,
                     proposal,
                     actor,
                     correlation_id,
                 )
-            new_hypotheses, duplicates = self._new_hypotheses(engagement_id, hypotheses, proposal.hypotheses)
-            for hypothesis in new_hypotheses:
-                await uow.hypotheses.add(workspace_id, hypothesis)
-            known_hypotheses = (*hypotheses, *new_hypotheses)
-            accepted, intent_duplicates = await self._accept_intents(
-                uow,
-                workspace_id,
-                engagement,
-                known_hypotheses,
-                intents,
-                proposal.intents,
-                budget,
-                now,
-            )
-            duplicates += intent_duplicates
-            decision = self._evaluate(
-                engagement,
-                goal_proofs,
-                coverage,
-                budget,
-                signals,
-                completion_requested=proposal.completion_requested,
-            )
-            recovery = None
-            if not accepted and decision.status == CompletionStatus.IN_PROGRESS:
-                recovery = self._recover(coverage, signals, state.no_progress_rounds)
-                if recovery.action in {RecoveryAction.ASK_OPERATOR, RecoveryAction.REQUEST_CAPABILITY}:
-                    decision = CompletionDecision(
-                        CompletionStatus.BLOCKED,
-                        recovery.reason,
-                        decision.gaps,
-                        decision.blockers,
-                    )
-            new_facts = state.last_evidence_hash is not None and state.last_evidence_hash != evidence_hash
-            state = state.record_round(
-                state_hash,
-                tuple(intent.id for intent in accepted),
-                planner_called=True,
-                new_facts=new_facts,
-                recovery_action=recovery.action if recovery is not None else None,
-                evidence_hash=evidence_hash,
-                now=now,
-            )
-            if is_new:
-                await uow.planning.add(workspace_id, state)
-            else:
-                await uow.planning.save(workspace_id, state, states[0].version)
-            await uow.events.append(
-                workspace_id,
-                EventEnvelope.create(
-                    event_type="planning.round_completed",
-                    schema_version=1,
-                    occurred_at=now,
-                    workspace_id=workspace_id,
-                    engagement_id=engagement_id,
-                    aggregate_type="planning",
-                    aggregate_id=state.id,
-                    aggregate_version=state.version,
-                    actor=actor,
-                    correlation_id=correlation_id,
-                    payload={
-                        "accepted_intents": len(accepted),
-                        "duplicates": duplicates,
-                        "completion": decision.status.value,
-                        "model_id": proposal.model_id,
-                        "context_hash": compiled.context.context_hash.value if compiled.context.context_hash else None,
-                        "input_tokens": proposal.telemetry.input_tokens if proposal.telemetry else 0,
-                        "output_tokens": proposal.telemetry.output_tokens if proposal.telemetry else 0,
-                        "context_tokens": compiled.context.token_estimate,
-                        "context_token_savings": compiled.optimization.token_savings,
-                        "compaction_duration_us": compiled.optimization.duration_us,
-                    },
-                ),
-            )
+            result = await self._apply_proposal(uow, current, proposal, actor, correlation_id)
+        self._record_metrics(current.compiled, result)
+        return result
+
+    async def _load_snapshot(
+        self,
+        workspace_id: WorkspaceId,
+        engagement_id: EngagementId,
+        budget_id: BudgetId | None,
+        signals: PlanningSignals,
+    ) -> _RoundSnapshot:
+        async with self._uow_factory() as uow:
+            snapshot = await self._read_snapshot(uow, workspace_id, engagement_id, budget_id, signals)
             await uow.commit()
-        self._metrics.context_compiled(compiled.context.token_estimate, len(compiled.context.artifact_slices))
-        self._metrics.context_optimized(compiled.optimization)
-        self._metrics.planning_round(len(accepted))
-        if proposal.telemetry is not None:
-            self._metrics.llm_call(proposal.telemetry)
+        return snapshot
+
+    async def _read_snapshot(
+        self,
+        uow: UnitOfWork,
+        workspace_id: WorkspaceId,
+        engagement_id: EngagementId,
+        budget_id: BudgetId | None,
+        input_signals: PlanningSignals,
+    ) -> _RoundSnapshot:
+        engagement = await uow.engagements.get(workspace_id, engagement_id)
+        if engagement is None:
+            raise AggregateNotFound("engagement", engagement_id)
+        states = await uow.planning.list(workspace_id, engagement_id)
+        if len(states) > 1:
+            raise InvariantViolation("Engagement must have only one planning state")
+        now = self._clock.now()
+        state = states[0] if states else PlanningState.create(engagement_id, created_at=now)
+        coverage = await uow.coverage.list(workspace_id, engagement_id)
+        hypotheses = await uow.hypotheses.list(workspace_id, engagement_id)
+        intents = await uow.intents.list(workspace_id, engagement_id)
+        signals = self._with_execution_signals(intents, input_signals)
+        graphs = await uow.graphs.list(workspace_id, engagement_id)
+        budget = await self._budget(uow, workspace_id, engagement_id, budget_id)
+        compiled = await self._context_compiler.compile(
+            uow,
+            engagement,
+            state,
+            coverage=coverage,
+            hypotheses=hypotheses,
+            intents=intents,
+            graphs=graphs,
+            budget=budget,
+            negative_history=signals.negative_history,
+            pivot_reasons=state.pivot_reasons(),
+            signal_state=signals.model_dump(mode="json", exclude={"force"}),
+        )
+        return _RoundSnapshot(
+            engagement=engagement,
+            state=state,
+            is_new=not states,
+            coverage=coverage,
+            hypotheses=hypotheses,
+            intents=intents,
+            graphs=graphs,
+            budget=budget,
+            signals=signals,
+            input_signals=input_signals,
+            compiled=compiled,
+        )
+
+    def _assert_current(self, expected: _RoundSnapshot, current: _RoundSnapshot) -> None:
+        if expected.compiled.state_hash != current.compiled.state_hash:
+            raise OptimisticConcurrencyError("planning", expected.state.id, expected.state.version)
+
+    def _inactive_result(self, snapshot: _RoundSnapshot) -> PlanningResult:
+        decision = CompletionDecision(CompletionStatus.ABORTED, "Engagement is not running")
+        return PlanningResult(
+            decision=decision,
+            recovery=None,
+            planner_called=False,
+            accepted_intent_ids=(),
+            duplicate_count=0,
+            state_hash=Fingerprint.create("planning.inactive", {"state": snapshot.engagement.state.value}),
+        )
+
+    def _early_result(
+        self,
+        snapshot: _RoundSnapshot,
+        decision: CompletionDecision,
+        recovery: RecoveryDecision | None = None,
+    ) -> PlanningResult:
+        return PlanningResult(
+            decision=decision,
+            recovery=recovery,
+            planner_called=False,
+            accepted_intent_ids=(),
+            duplicate_count=0,
+            state_hash=snapshot.compiled.state_hash,
+            optimization=snapshot.compiled.optimization,
+        )
+
+    async def _apply_proposal(
+        self,
+        uow: UnitOfWork,
+        snapshot: _RoundSnapshot,
+        proposal: PlannerProposal,
+        actor: str,
+        correlation_id: UUID,
+    ) -> PlanningResult:
+        now = self._clock.now()
+        engagement = snapshot.engagement
+        state = snapshot.state
+        compiled = snapshot.compiled
+        new_hypotheses, duplicates = self._new_hypotheses(engagement.id, snapshot.hypotheses, proposal.hypotheses)
+        for hypothesis in new_hypotheses:
+            await uow.hypotheses.add(snapshot.engagement.workspace_id, hypothesis)
+        known_hypotheses = (*snapshot.hypotheses, *new_hypotheses)
+        accepted, intent_duplicates = await self._accept_intents(
+            uow,
+            engagement.workspace_id,
+            engagement,
+            known_hypotheses,
+            snapshot.intents,
+            proposal.intents,
+            snapshot.budget,
+            now,
+        )
+        duplicates += intent_duplicates
+        decision = self._evaluate(
+            engagement,
+            {proof.goal_id: proof.evidence_ids for proof in state.goal_proofs},
+            snapshot.coverage,
+            snapshot.budget,
+            snapshot.signals,
+            completion_requested=proposal.completion_requested,
+        )
+        recovery = None
+        if proposal.failure in {
+            PlannerFailureKind.UNAVAILABLE,
+            PlannerFailureKind.TIMEOUT,
+            PlannerFailureKind.SCHEMA_INVALID,
+        }:
+            decision = CompletionDecision(
+                CompletionStatus.DEGRADED,
+                f"Planner failed: {proposal.failure.value}",
+                decision.gaps,
+                decision.blockers,
+            )
+            recovery = RecoveryDecision(RecoveryAction.REQUEST_CAPABILITY, "Planner provider requires recovery")
+        elif not accepted and decision.status == CompletionStatus.IN_PROGRESS:
+            recovery = self._recover(snapshot.coverage, snapshot.signals, state.no_progress_rounds)
+            if recovery.action in {RecoveryAction.ASK_OPERATOR, RecoveryAction.REQUEST_CAPABILITY}:
+                decision = CompletionDecision(
+                    CompletionStatus.BLOCKED,
+                    recovery.reason,
+                    decision.gaps,
+                    decision.blockers,
+                )
+        new_facts = state.last_evidence_hash is not None and state.last_evidence_hash != compiled.evidence_hash
+        state = state.record_round(
+            compiled.state_hash,
+            tuple(intent.id for intent in accepted),
+            planner_called=True,
+            new_facts=new_facts,
+            recovery_action=recovery.action if recovery is not None else None,
+            evidence_hash=compiled.evidence_hash,
+            now=now,
+        )
+        if snapshot.is_new:
+            await uow.planning.add(engagement.workspace_id, state)
+        else:
+            await uow.planning.save(engagement.workspace_id, state, snapshot.state.version)
+        await uow.events.append(
+            engagement.workspace_id,
+            EventEnvelope.create(
+                event_type="planning.round_completed",
+                schema_version=1,
+                occurred_at=now,
+                workspace_id=engagement.workspace_id,
+                engagement_id=engagement.id,
+                aggregate_type="planning",
+                aggregate_id=state.id,
+                aggregate_version=state.version,
+                actor=actor,
+                correlation_id=correlation_id,
+                payload={
+                    "accepted_intents": len(accepted),
+                    "duplicates": duplicates,
+                    "completion": decision.status.value,
+                    "model_id": proposal.model_id,
+                    "planner_failure": proposal.failure.value if proposal.failure is not None else None,
+                    "context_hash": compiled.context.context_hash.value if compiled.context.context_hash else None,
+                    "input_tokens": proposal.telemetry.input_tokens if proposal.telemetry else 0,
+                    "output_tokens": proposal.telemetry.output_tokens if proposal.telemetry else 0,
+                    "context_tokens": compiled.context.token_estimate,
+                    "context_token_savings": compiled.optimization.token_savings,
+                    "compaction_duration_us": compiled.optimization.duration_us,
+                },
+            ),
+        )
+        await uow.commit()
         return PlanningResult(
             decision=decision,
             recovery=recovery,
             planner_called=True,
             accepted_intent_ids=tuple(intent.id for intent in accepted),
             duplicate_count=duplicates,
-            state_hash=state_hash,
+            state_hash=compiled.state_hash,
             telemetry=proposal.telemetry,
             proposal_hypotheses=len(proposal.hypotheses),
             proposal_intents=len(proposal.intents),
             optimization=compiled.optimization,
+            planner_failure=proposal.failure,
         )
+
+    def _record_metrics(self, compiled: CompiledContext, result: PlanningResult) -> None:
+        self._metrics.context_compiled(compiled.context.token_estimate, len(compiled.context.artifact_slices))
+        self._metrics.context_optimized(compiled.optimization)
+        self._metrics.planning_round(len(result.accepted_intent_ids))
+        if result.telemetry is not None:
+            self._metrics.llm_call(result.telemetry)
 
     async def _shadow_result(
         self,
@@ -365,6 +457,17 @@ class PlanningService:
             signals,
             completion_requested=proposal.completion_requested,
         )
+        if proposal.failure in {
+            PlannerFailureKind.UNAVAILABLE,
+            PlannerFailureKind.TIMEOUT,
+            PlannerFailureKind.SCHEMA_INVALID,
+        }:
+            decision = CompletionDecision(
+                CompletionStatus.DEGRADED,
+                f"Planner failed: {proposal.failure.value}",
+                decision.gaps,
+                decision.blockers,
+            )
         recovery = self._recover(coverage, signals, state.no_progress_rounds) if not proposal.intents else None
         telemetry = proposal.telemetry or LLMCallTelemetry(
             model_id=proposal.model_id,
@@ -399,6 +502,7 @@ class PlanningService:
                     "duplicates": duplicates,
                     "completion": decision.status.value,
                     "model_id": proposal.model_id,
+                    "planner_failure": proposal.failure.value if proposal.failure is not None else None,
                     "state_hash": state_hash.value,
                     "context_hash": telemetry.context_hash.value,
                     "input_tokens": telemetry.input_tokens,
@@ -426,6 +530,7 @@ class PlanningService:
             proposal_hypotheses=len(proposal.hypotheses),
             proposal_intents=len(proposal.intents),
             optimization=compiled.optimization,
+            planner_failure=proposal.failure,
         )
 
     async def _accept_intents(

@@ -23,8 +23,11 @@ def test_domain_has_no_application_or_infrastructure_dependencies() -> None:
             else:
                 continue
             for module in modules:
-                if module.startswith("dnoscanner") and not module.startswith("dnoscanner.domain"):
-                    violations.append(f"{path.name}:{node.lineno}: {module}")
+                violations.extend(
+                    f"{path.name}:{node.lineno}: {module}"
+                    for module in modules
+                    if module.startswith("dnoscanner") and not module.startswith("dnoscanner.domain")
+                )
 
     assert not violations, "\n".join(violations)
 
@@ -42,7 +45,8 @@ def test_application_has_no_infrastructure_dependencies() -> None:
             else:
                 continue
             for module in modules:
-                if module.startswith(forbidden):
-                    violations.append(f"{path.name}:{node.lineno}: {module}")
+                violations.extend(
+                    f"{path.name}:{node.lineno}: {module}" for module in modules if module.startswith(forbidden)
+                )
 
     assert not violations, "\n".join(violations)

@@ -130,7 +130,7 @@ async def make_executor(now: datetime, tmp_path: Path, port: int):
         artifacts,
         evidence,
         observations,
-        TrafficService(factory),
+        TrafficService(factory, observations, FixedClock(now)),
         FixedClock(now),
     )
     action = Action.create(
@@ -168,6 +168,11 @@ async def test_http_replay_captures_fresh_evidence_and_is_idempotent(
     async with InMemoryUnitOfWork(state) as uow:
         exchanges = await uow.traffic.list(context.workspace_id, action.engagement_id)
         assert len(exchanges) == 1 and exchanges[0].status_code == 200
+        connection = exchanges[0].connection
+        assert connection is not None
+        assert connection.kind.value == "direct"
+        assert connection.resolved.host == "127.0.0.1"
+        assert connection.connected.host == "127.0.0.1"
         coverage = await uow.coverage.list(context.workspace_id, action.engagement_id)
         assert len(coverage) == 1 and coverage[0].state == CoverageState.COVERED
         request_evidence = await uow.evidence.get(context.workspace_id, exchanges[0].evidence_ids[0])

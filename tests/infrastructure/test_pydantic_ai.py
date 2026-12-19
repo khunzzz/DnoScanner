@@ -104,7 +104,7 @@ async def test_pydantic_ai_rejects_unknown_assets(now: datetime) -> None:
     result = await planner.plan(context)
 
     assert not result.hypotheses and not result.intents
-    assert result.telemetry is not None and result.telemetry.validated_outcome == "validation_failed"
+    assert result.telemetry is not None and result.telemetry.validated_outcome == "schema_invalid"
 
 
 @pytest.mark.asyncio
@@ -115,7 +115,7 @@ async def test_freehand_pydantic_ai_exposes_shell_tool() -> None:
 
     calls = 0
 
-    async def shell(command: tuple[str, ...], timeout: float) -> ShellResult:
+    async def shell(command: tuple[str, ...], timeout_seconds: float) -> ShellResult:
         nonlocal calls
         calls += 1
         return ShellResult(exit_code=0, stdout="ok", stderr="", status="succeeded")
