@@ -3,6 +3,7 @@ from __future__ import annotations
 import ipaddress
 import os
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import uuid4
 
 import psycopg
@@ -12,6 +13,12 @@ from psycopg.conninfo import make_conninfo
 
 from dnoscanner.domain.engagement import Origin, Scope
 from dnoscanner.domain.ids import AssetId, EngagementId, EvidenceId, WorkspaceId, new_id
+
+
+@pytest.fixture(autouse=True, scope="session")
+def temporal_download_directories() -> None:
+    for directory in (".tmp/temporal-test-server", ".tmp/temporal-dev-server"):
+        Path(directory).mkdir(parents=True, exist_ok=True)
 
 
 @pytest.fixture
