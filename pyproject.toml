@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "dnoscanner"
 version = "0.1.0"
 description = "Scope-bound autonomous black-box assessment harness"
+readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "click>=8.2,<9",

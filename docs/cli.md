@@ -1,0 +1,225 @@
+# Команды CLI
+
+Общий синтаксис:
+
+```bash
+uv run dnoscanner [GLOBAL_OPTIONS] COMMAND [ARGS]
+```
+
+Установленный пакет предоставляет ту же команду без префикса: `dnoscanner ...`.
+
+## Глобальные параметры
+
+| Параметр | Назначение |
+|---|---|
+| `--workspace UUID` | Текущий workspace. Можно задать через `DNOSCANNER_WORKSPACE`. |
+| `--engagement UUID` | Текущий engagement. Можно задать через `DNOSCANNER_ENGAGEMENT`. |
+| `--json` | JSON-вывод. Ставится до названия команды. |
+| `--version` | Версия пакета. |
+| `--help` | Справка по текущей команде. |
+
+Для большинства engagement-команд нужны оба UUID. Исключения: `doctor`, `model doctor`, `workspace create`, `engagement create` требует только workspace, а `evidence verify` работает с локальным архивом.
+
+Полный список опций конкретной команды всегда доступен через `--help`, например:
+
+```bash
+uv run dnoscanner replay --help
+uv run dnoscanner browser capture --help
+```
+
+## Зависимости команд
+
+| Условие | Команды |
+|---|---|
+| Только локальные файлы | `evidence verify`, `eval compact`, `eval benchmark`, `eval profile`, `eval compare` |
+| PostgreSQL | workspace/engagement, import, queries, backup, outbox и остальные команды состояния |
+| PostgreSQL + Temporal + worker | `replay`, `run once/auto/pause/resume/abort`, `action`, `browser capture`, `sandbox run`, `register run`, `freehand run`, `intercept forward`, интерактивный `run watch` |
+| Настроенный agent provider | `brief run`, `plan round` с реальным планированием, autonomous режим, `freehand run`, `model doctor --probe` |
+| Настроенный browser | `browser capture`, `register run` |
+| Настроенный sandbox | `sandbox run`, `freehand run`, sandboxed browser, `extension publish` |
+| Включённый Caido | `caido doctor`, `caido findings export` |
+
+## Обзор всех групп
+
+| Группа | Назначение |
+|---|---|
+| `workspace`, `engagement` | Создание рабочего контекста и запуск engagement. |
+| `budget`, `plan`, `run` | Лимиты, planning rounds и autonomous execution. |
+| `brief`, `threat-model`, `research` | Engagement Brief, threat model и очередь исследований. |
+| `har`, `storage-state`, `replay`, `traffic` | Импорт, сессии, повтор и просмотр трафика. |
+| `intercept`, `action` | Ручное изменение запросов и approval/deny. |
+| `web`, `browser`, `source` | JavaScript, browser evidence и анализ исходного кода. |
+| `sandbox`, `freehand` | Изолированные команды и shell-first agent. |
+| `finding`, `evidence` | CVSS, экспорт findings и офлайн-проверка ZIP. |
+| `domain-pack`, `bpg` | DomainPack и Business Process Graph. |
+| `knowledge` | Источники знаний, документы, поиск и гипотезы. |
+| `model`, `caido` | Диагностика модели и Caido integration. |
+| `register` | Автоматическая регистрация с mailbox. |
+| `worker` | Temporal worker и authenticated management API. |
+| `extension` | Публикация проверенного extension manifest. |
+| `oob` | Out-of-band interactions и listeners. |
+| `retention`, `backup`, `outbox` | Жизненный цикл данных и восстановление после сбоев. |
+| `eval` | Compaction, профилирование и сравнение agent modes. |
+| `doctor` | Проверка загрузки CLI и базовой конфигурации. |
+
+## Контекст и запуск
+
+```bash
+uv run dnoscanner doctor
+uv run dnoscanner workspace create NAME
+uv run dnoscanner --workspace WORKSPACE_ID engagement create CONFIG.json
+uv run dnoscanner engagement start
+uv run dnoscanner budget create --requests 120
+uv run dnoscanner run watch --once
+```
+
+`engagement start` переводит `draft → ready → running`. `run watch --once` выводит один JSON snapshot; без флага открывается Textual dashboard.
+
+## Planning и autonomous execution
+
+```bash
+uv run dnoscanner brief run
+uv run dnoscanner brief show
+uv run dnoscanner brief annotate 'Текст от оператора'
+uv run dnoscanner threat-model show
+uv run dnoscanner research queue
+uv run dnoscanner plan round [--shadow] [--force]
+uv run dnoscanner run once [--budget BUDGET_ID]
+uv run dnoscanner run auto [--budget BUDGET_ID] [--interval 5] [--max-rounds 100]
+uv run dnoscanner run pause
+uv run dnoscanner run resume
+uv run dnoscanner run abort
+```
+
+## Трафик и сессии
+
+```bash
+uv run dnoscanner har import PATH --role ROLE
+uv run dnoscanner storage-state import PATH --origin ORIGIN --role ROLE
+uv run dnoscanner replay TEMPLATE_ID --budget BUDGET_ID --role ROLE [--wait]
+uv run dnoscanner traffic list [--role ROLE]
+uv run dnoscanner traffic show EXCHANGE_ID
+uv run dnoscanner traffic follow [--role ROLE] [--once]
+uv run dnoscanner traffic annotate EXCHANGE_ID 'Текст'
+uv run dnoscanner traffic annotations [--exchange EXCHANGE_ID]
+```
+
+Дополнительные replay options: `--mode baseline|proof|verification|negative_control`, `--protocol http1|http2|websocket|sse`, `--noise-profile passive|low|normal|aggressive`, `--idempotency-key KEY`.
+
+## Intercept и approvals
+
+```bash
+uv run dnoscanner intercept hold TEMPLATE_ID
+uv run dnoscanner intercept modify INTERCEPT_ID [OPTIONS]
+uv run dnoscanner intercept forward INTERCEPT_ID --budget BUDGET_ID --role ROLE [--wait]
+uv run dnoscanner intercept drop INTERCEPT_ID
+uv run dnoscanner action approve ACTION_ID
+uv run dnoscanner action deny ACTION_ID
+```
+
+`intercept modify` поддерживает `--method`, `--path`, повторяемые `--set-header` и `--drop-header`, `--body`, `--media-type`, `--clear-body`.
+
+## Web, browser и source
+
+```bash
+uv run dnoscanner web analyze-js PATH --url SOURCE_URL --role ROLE [--source-map PATH]
+uv run dnoscanner browser capture URL --budget BUDGET_ID --role ROLE [--trace] [--wait]
+uv run dnoscanner source import DIRECTORY [--role analyst]
+uv run dnoscanner source symbols SNAPSHOT_ID [QUERY]
+uv run dnoscanner source routes SNAPSHOT_ID [QUERY] [--method METHOD]
+uv run dnoscanner source calls SNAPSHOT_ID [QUERY]
+uv run dnoscanner source dataflows SNAPSHOT_ID [QUERY]
+```
+
+Browser options: `--full-page/--no-full-page`, `--timeout`, `--max-requests`, `--evidence-role`, `--idempotency-key`.
+
+## Sandbox и FreeHand
+
+```bash
+uv run dnoscanner sandbox doctor
+uv run dnoscanner sandbox run IMAGE_DIGEST --budget BUDGET_ID [OPTIONS] -- COMMAND [ARGS]
+uv run dnoscanner freehand run GOAL --budget BUDGET_ID --image IMAGE_DIGEST --authorized
+```
+
+Sandbox options: `--backend docker|gvisor|firecracker`, `--network none|scoped`, `--input-artifact UUID`, `--secret ID:VERSION`, `--timeout`, `--max-network-requests`, `--network-rps`, `--idempotency-key`.
+
+FreeHand дополнительно принимает `--backend docker|gvisor`, `--network none|scoped`, `--runtime`, `--max-command-timeout`.
+
+## Findings и evidence
+
+```bash
+uv run dnoscanner finding severity FINDING_ID \
+  --vector VECTOR --rationale TEXT --business-risk RISK
+
+uv run dnoscanner finding export FINDING_ID \
+  [--format json,md,html,zip] [--output DIRECTORY]
+
+uv run dnoscanner evidence verify ARCHIVE.zip
+```
+
+## Knowledge и Business Process Graph
+
+```bash
+uv run dnoscanner knowledge sources add SOURCE.yaml
+uv run dnoscanner knowledge sources doctor
+uv run dnoscanner knowledge import PATH --source SOURCE_ID --title TITLE --url URL
+uv run dnoscanner knowledge search QUERY [--source SOURCE_ID] [--namespace public] [--limit 10]
+uv run dnoscanner knowledge inspect DOCUMENT_ID
+uv run dnoscanner knowledge hypothesize DOCUMENT_ID [REQUIRED_OPTIONS]
+uv run dnoscanner domain-pack install PACK.json
+uv run dnoscanner bpg show
+```
+
+Для `knowledge hypothesize` обязательны statement, минимум один asset, role, risk, action, experiment, success и falsify. Точные имена параметров показывает `uv run dnoscanner knowledge hypothesize --help`.
+
+## Registration, model и Caido
+
+```bash
+uv run dnoscanner register run URL --budget BUDGET_ID --role ROLE [--wait]
+uv run dnoscanner model doctor [--probe]
+uv run dnoscanner caido doctor
+uv run dnoscanner caido findings export FINDING_ID --request-id CAIDO_REQUEST_ID
+```
+
+## Workers и extensions
+
+```bash
+uv run dnoscanner worker run
+uv run dnoscanner worker serve [--host 127.0.0.1] [--port 8443] [TLS_OPTIONS]
+uv run dnoscanner extension publish MANIFEST.json [--core-version 0.1.0]
+```
+
+`worker serve` требует OIDC JWKS URL и issuer. Для mTLS одновременно передаются `--certificate`, `--private-key` и `--certificate-authority`; `--crl` опционален.
+
+## OOB
+
+```bash
+uv run dnoscanner oob register --kind dns|http|email [--ttl 300]
+uv run dnoscanner oob wait INTERACTION_ID [--timeout 30]
+uv run dnoscanner oob serve --kind dns|http|email [--host HOST] [--port PORT] [--domain DOMAIN]
+```
+
+Сначала зарегистрируйте interaction и используйте выданный correlation address. Примеры listeners приведены в [runbook](operations.md#oob-listeners).
+
+## Backup, retention и outbox
+
+```bash
+uv run dnoscanner backup create --output ARCHIVE.gbbackup --key-output KEY_FILE
+uv run dnoscanner backup inspect ARCHIVE.gbbackup
+uv run dnoscanner backup verify ARCHIVE.gbbackup --key KEY_FILE
+uv run dnoscanner backup restore ARCHIVE.gbbackup --key KEY_FILE
+uv run dnoscanner retention apply --rule trace:86400 --rule browser-video:3600
+uv run dnoscanner outbox dead [--limit 100]
+uv run dnoscanner outbox retry EVENT_ID
+```
+
+Restore требует пустой target workspace и совпадение migration checksums и vault key fingerprint. Подробная последовательность — в [runbook](operations.md).
+
+## Evaluation
+
+```bash
+uv run dnoscanner eval compact CONTEXT.json [--output COMPACT.json]
+uv run dnoscanner eval benchmark CONTEXT.json [--iterations 100] [--output REPORT.json]
+uv run dnoscanner eval profile CONTEXT.json [--iterations 100] --output PROFILE.txt
+uv run dnoscanner eval compare --freehand FREEHAND.json --planning PLANNING.json
+```

@@ -1,106 +1,169 @@
 # Operational runbook
 
-## Configuration
+Документ предназначен операторам развёрнутого DnoScanner. Пользовательские команды описаны в [CLI reference](cli.md), переменные — в [настройках](configuration.md).
 
-Use separate persistent paths and a private database network in production:
+## Базовая конфигурация
+
+В production используйте постоянные раздельные пути и private database network:
 
 ```bash
-export DNOSCANNER_DATABASE__DSN='postgresql://user:password@postgres/dnoscanner'
+export DNOSCANNER_DATABASE__DSN='postgresql://USER:PASSWORD@postgres/dnoscanner'
 export DNOSCANNER_ARTIFACT_ROOT='/var/lib/dnoscanner/artifacts'
 export DNOSCANNER_VAULT_ROOT='/var/lib/dnoscanner/vault'
 export DNOSCANNER_TEMPORAL__ADDRESS='temporal:7233'
 ```
 
-The CLI applies checksummed migrations under a PostgreSQL advisory lock when it creates the application container. Keep database, artifact store, vault and backup encryption keys under separate access policies.
+CLI применяет checksummed PostgreSQL migrations под advisory lock при создании application container. Database, artifacts, vault и backup encryption keys должны иметь раздельные access policies.
 
-## Routine health checks
+## Регулярные проверки
 
 ```bash
 uv run dnoscanner model doctor
-uv run dnoscanner model doctor --probe  # only with an explicitly enabled provider
-uv run dnoscanner caido doctor          # when Caido is enabled
+uv run dnoscanner caido doctor
 uv run dnoscanner outbox dead --limit 100
 ```
 
-Do not enable provider probes or raw target-data disclosure on a secret lane without an approved provider data policy.
+`caido doctor` нужен только при включённом Caido. Provider probe выполняет внешний запрос:
 
-## Backup
+```bash
+uv run dnoscanner model doctor --probe
+```
 
-Create an encrypted workspace backup and a separate 32-byte key:
+Запускайте probe только для явно включённого провайдера с утверждённой data policy.
+
+## Резервное копирование
+
+Создайте зашифрованный workspace backup и отдельный 32-byte key:
 
 ```bash
 uv run dnoscanner --workspace "$WORKSPACE_ID" backup create \
   --output /secure-backups/workspace.gbbackup \
   --key-output /secure-keys/workspace.key
-
-uv run dnoscanner backup inspect /secure-backups/workspace.gbbackup
-uv run dnoscanner backup verify /secure-backups/workspace.gbbackup \
-  --key /secure-keys/workspace.key
 ```
 
-The key is written with mode `0600` and is never printed by the command. Store it separately from the archive. The archive contains encrypted domain state and artifacts, vault references and key fingerprints, extension/config versions and migration checksums. Vault secret envelopes and the vault master key are managed separately.
-
-## Clean-environment restore
-
-1. Provision an empty PostgreSQL database, empty artifact directory and a stopped worker pool.
-2. Restore the original vault master key through the key-management procedure into the target vault root. Do not copy it into the backup archive.
-3. Point `DNOSCANNER_DATABASE__DSN`, `DNOSCANNER_ARTIFACT_ROOT` and `DNOSCANNER_VAULT_ROOT` to the clean target.
-4. Inspect and verify before restore:
+Проверьте архив:
 
 ```bash
 uv run dnoscanner backup inspect /secure-backups/workspace.gbbackup
 uv run dnoscanner backup verify /secure-backups/workspace.gbbackup \
   --key /secure-keys/workspace.key
-uv run dnoscanner --workspace "$WORKSPACE_ID" backup restore \
-  /secure-backups/workspace.gbbackup --key /secure-keys/workspace.key
 ```
 
-Restore requires matching migration checksums and vault key fingerprint, and an empty target workspace. It rejects unknown future schemas, invalid artifacts and partial targets. Start workers only after restore succeeds and verify that `backup.restored` is present in the audit events. Resume Temporal workflows through their existing workflow IDs and task queues; the automated drill verifies continuation without repeating the completed activity.
+Ключ записывается с mode `0600` и не выводится в терминал. Храните его отдельно от архива.
 
-If restore fails after writing an immutable artifact but before the database transaction commits, retry after correcting the cause. Content-addressed orphan payloads can later be reconciled by retention without changing domain state.
+Backup содержит зашифрованное domain state и artifacts, vault references и key fingerprints, extension/config versions и migration checksums. Vault secret envelopes и master key управляются отдельной key-management процедурой.
+
+## Восстановление в чистом окружении
+
+1. Подготовьте пустую PostgreSQL database, пустой artifact directory и остановленные workers.
+2. Восстановите исходный vault master key через key-management процедуру в target vault root.
+3. Настройте `DNOSCANNER_DATABASE__DSN`, `DNOSCANNER_ARTIFACT_ROOT` и `DNOSCANNER_VAULT_ROOT` на чистое окружение.
+4. Проверьте архив до restore:
+
+```bash
+uv run dnoscanner backup inspect /secure-backups/workspace.gbbackup
+uv run dnoscanner backup verify /secure-backups/workspace.gbbackup \
+  --key /secure-keys/workspace.key
+```
+
+5. Выполните restore:
+
+```bash
+uv run dnoscanner --workspace "$WORKSPACE_ID" backup restore \
+  /secure-backups/workspace.gbbackup \
+  --key /secure-keys/workspace.key
+```
+
+Restore требует:
+
+- пустой target workspace;
+- совпадающие migration checksums;
+- совпадающий vault key fingerprint;
+- валидные artifacts и поддерживаемую schema version.
+
+Запускайте workers только после успешного restore. Проверьте наличие `backup.restored` в audit events. Temporal workflows продолжаются по существующим workflow IDs и task queues; restore drill проверяет continuation без повторения завершённого side effect.
+
+Если сбой произошёл после записи immutable artifact, но до database commit, устраните причину и повторите restore. Content-addressed orphan payload можно позже обработать retention без изменения domain state.
 
 ## Retention
 
-Apply an explicit TTL per artifact role:
+TTL задаётся явно для каждой artifact role:
 
 ```bash
 uv run dnoscanner --workspace "$WORKSPACE_ID" --engagement "$ENGAGEMENT_ID" \
-  retention apply --rule trace:86400 --rule browser-video:3600
+  retention apply \
+  --rule trace:86400 \
+  --rule browser-video:3600
 ```
 
-Proof, baseline, verification and other non-context evidence are protected. Shared content is retained while another reference exists. Inspect `cleanup.planned`, `cleanup.deleted` and `cleanup.failed` events before reducing retention periods.
+Значение после двоеточия — TTL в секундах. Proof, baseline, verification и другие non-context evidence защищены. Shared content сохраняется, пока существует другой reference.
+
+Перед сокращением retention проверьте события `cleanup.planned`, `cleanup.deleted` и `cleanup.failed`.
 
 ## OOB listeners
 
-Register an interaction before injecting its correlation address:
+Сначала зарегистрируйте interaction, затем используйте его correlation address в проверке:
 
 ```bash
 uv run dnoscanner --workspace "$WORKSPACE_ID" --engagement "$ENGAGEMENT_ID" \
   oob register --kind dns
+```
+
+Примеры listeners для лаборатории:
+
+```bash
 uv run dnoscanner oob serve --kind dns --host 127.0.0.1 --port 5353 --domain oob.example
 uv run dnoscanner oob serve --kind email --host 127.0.0.1 --port 2525 --domain oob.example
 uv run dnoscanner oob serve --kind http --host 127.0.0.1 --port 8081
 ```
 
-DNS uses `workspace.interaction.oob.example` as QNAME. SMTP uses `workspace.interaction@oob.example` as recipient. Keep listeners private or place them behind controlled ingress. Payloads are stored as sensitive evidence; events contain only correlation and lifecycle metadata.
+DNS использует `workspace.interaction.oob.example` как QNAME. SMTP использует `workspace.interaction@oob.example` как recipient.
 
-## Outbox incident
+Оставляйте listeners в private network или за controlled ingress. Payloads сохраняются как sensitive evidence; events содержат correlation и lifecycle metadata.
 
-1. Inspect `uv run dnoscanner outbox dead`.
-2. Confirm the publisher failure and repair credentials/connectivity without copying payload secrets into tickets or logs.
-3. Retry a specific event with `uv run dnoscanner outbox retry EVENT_ID`.
-4. Watch queue lag and repeated dead-letter events. Stop the relay if poison events continue.
+## Dead-letter в outbox
 
-An expired claim cannot be acknowledged by its former owner. A retried dead letter receives a fresh claim and normal idempotency checks.
+1. Посмотрите события:
 
-## Execution uncertainty
+```bash
+uv run dnoscanner outbox dead --limit 100
+```
 
-For `unknown_outcome`, pause the engagement and reconcile the target before any retry. Use the action ID, executor receipt, connection provenance and existing evidence to determine whether the side effect happened. Do not replay a side-effecting request solely because the client timed out.
+2. Установите причину сбоя publisher и восстановите credentials/connectivity. Не копируйте payload secrets в tickets или logs.
+3. Повторите конкретное событие:
 
-## Remote worker incident
+```bash
+uv run dnoscanner outbox retry EVENT_ID
+```
 
-Drain the worker through the authenticated management API, stop enrollment/heartbeat, and wait for active leases to expire. Restore or reconnect persistence before restarting workers. Preserve workflow IDs and task queue capability assignments. Cross-workspace denial, expired credentials and revoked principals must be checked before investigating payloads.
+4. Наблюдайте queue lag и повторные dead letters. При продолжающихся poison events остановите relay и разберите schema/consumer failure.
+
+Expired claim не может быть acknowledged прежним owner. Retried dead letter получает новый claim и проходит обычные idempotency checks.
+
+## Неизвестный результат выполнения
+
+При `unknown_outcome`:
+
+1. Поставьте engagement на pause.
+2. Найдите action ID, executor receipt, connection provenance и уже сохранённые evidence.
+3. Сверьте фактическое состояние цели: side effect мог произойти даже при client timeout.
+4. Зафиксируйте результат reconciliation и только затем решайте, допустим ли новый action.
+
+Не повторяйте side-effecting request только из-за таймаута клиента.
+
+## Инцидент с remote worker
+
+1. Выполните drain через authenticated management API.
+2. Остановите enrollment/heartbeat и дождитесь истечения active leases.
+3. Восстановите persistence или подключение к ней.
+4. Перезапустите workers с прежними workflow IDs и task queue capability assignments.
+5. До анализа payloads проверьте cross-workspace denial, expired credentials и revoked principals.
 
 ## Security incident
 
-Revoke affected sessions and vault references, pause the engagement, disable the affected provider/extension and preserve proof evidence. Rotate the vault key through the key-management procedure rather than placing key material in backup/config files. Review sensitive artifacts, model provider disclosure policy, Caido tokens and OIDC/mTLS audit lineage before resuming.
+- Отзовите затронутые sessions и vault references.
+- Поставьте engagement на pause.
+- Отключите затронутый provider или extension.
+- Сохраните proof evidence.
+- Выполните vault key rotation через key-management процедуру, не помещая ключи в backup/config files.
+- Проверьте sensitive artifacts, provider disclosure policy, Caido tokens и OIDC/mTLS audit lineage перед resume.
