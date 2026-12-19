@@ -9,6 +9,7 @@ from dnoscanner.cli_support import _container, _emit, _ids, _state, _temporal_cl
 from dnoscanner.contracts.workflows import AutonomousControl, AutonomousWorkflowInput, IntentCompletion
 from dnoscanner.domain.ids import BudgetId
 from dnoscanner.infrastructure.temporal.autonomous import AutonomousWorkflow
+from dnoscanner.infrastructure.temporal.verification import VerificationWorkflow
 from dnoscanner.infrastructure.temporal.workflows import IntentWorkflow
 
 
@@ -34,6 +35,7 @@ def register(cli: click.Group) -> None:
             result = await core.autonomous.round(input, actor="operator", correlation_id=uuid4())
             client = await _temporal_client(state)
             outcomes = []
+            verifications = []
             completions = []
             for submission in result.submissions:
                 handle = await client.start_workflow(
@@ -51,7 +53,16 @@ def register(cli: click.Group) -> None:
                 actor="operator",
                 correlation_id=uuid4(),
             )
-            return {"round": result, "outcomes": outcomes}
+            for verification_input in result.verifications:
+                verification_handle = await client.start_workflow(
+                    VerificationWorkflow.run,
+                    verification_input,
+                    id=f"verification-{verification_input.run_id}",
+                    task_queue=state.settings.temporal.task_queue,
+                )
+                verification_result = await verification_handle.result()
+                verifications.append(verification_result.model_dump(mode="json"))
+            return {"round": result, "outcomes": outcomes, "verifications": verifications}
 
         _emit(ctx, asyncio.run(execute()))
 

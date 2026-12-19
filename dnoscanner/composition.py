@@ -35,6 +35,8 @@ from dnoscanner.application.sessions import SessionBroker, StorageStateService
 from dnoscanner.application.severity import SeverityService
 from dnoscanner.application.source import SourceService
 from dnoscanner.application.source_queries import SourceQueryService
+from dnoscanner.application.target_profile import TargetProfileService
+from dnoscanner.application.tools import WorkspaceToolService
 from dnoscanner.application.traffic import TrafficService
 from dnoscanner.application.unit_of_work import UnitOfWork
 from dnoscanner.application.validator import FindingValidator
@@ -77,6 +79,7 @@ from dnoscanner.infrastructure.temporal.autonomous import AutonomousActivities, 
 from dnoscanner.infrastructure.temporal.engagement import EngagementWorkflow
 from dnoscanner.infrastructure.temporal.verification import VerificationActivities, VerificationWorkflow
 from dnoscanner.infrastructure.temporal.workflows import IntentWorkflow
+from dnoscanner.infrastructure.tools.executor import GenericToolExecutor
 from dnoscanner.infrastructure.web.javascript import TreeSitterJavaScriptAnalyzer
 from dnoscanner.infrastructure.web.source_maps import JsonSourceMapParser
 from dnoscanner.ports.agents import AgentRuntime, PlannerProposal, PlanningContext
@@ -86,6 +89,7 @@ from dnoscanner.ports.browser import BrowserEngine
 from dnoscanner.ports.caido import CaidoGateway
 from dnoscanner.ports.clock import Clock
 from dnoscanner.ports.execution import ActionExecutor
+from dnoscanner.ports.extensions import ExtensionChecks
 from dnoscanner.ports.http import HttpTransport
 from dnoscanner.ports.knowledge import KnowledgeProvider
 from dnoscanner.ports.mailbox import MailboxProvider
@@ -159,6 +163,8 @@ class CoreContainer:
     caido: CaidoService | None = None
     publications: ExtensionPublicationService | None = None
     backup: BackupService | None = None
+    workspace_tools: WorkspaceToolService | None = None
+    target_profiles: TargetProfileService | None = None
     database_pool: AsyncConnectionPool | None = None
 
     async def close(self) -> None:
@@ -198,18 +204,23 @@ def build_core(
     analyst: AnalystRuntime | None = None,
     vault: SecretVault | None = None,
     database_pool: AsyncConnectionPool | None = None,
+    action_kinds: tuple[str, ...] = (),
+    extension_checks: ExtensionChecks | None = None,
 ) -> CoreContainer:
     actions = ActionService(uow_factory, clock)
     evidence = EvidenceService(uow_factory, artifacts, clock)
     verification = VerificationService(uow_factory, clock, FindingValidator(artifacts), verifier)
+    target_profiles = TargetProfileService(uow_factory, clock, action_kinds)
     planning = PlanningService(
         uow_factory,
         clock,
         agents,
         artifacts=artifacts,
         shadow_mode=shadow_mode,
+        action_kinds=action_kinds,
+        target_profiles=target_profiles,
     )
-    autonomous = AutonomousService(uow_factory, planning, clock)
+    autonomous = AutonomousService(uow_factory, planning, verification, clock)
     return CoreContainer(
         uow_factory=uow_factory,
         artifacts=artifacts,
@@ -246,6 +257,8 @@ def build_core(
         source=SourceService(uow_factory, LocalDirectorySourceProvider(), PythonSourceAnalyzer(), evidence, clock),
         source_queries=SourceQueryService(uow_factory, artifacts, PythonSourceAnalyzer()),
         retention=RetentionService(uow_factory, artifacts, clock),
+        workspace_tools=WorkspaceToolService(uow_factory, clock, extension_checks),
+        target_profiles=target_profiles,
         state=state,
         database_pool=database_pool,
     )
@@ -313,13 +326,15 @@ def build_web_core(
             clock,
         )
     if sandbox_providers:
-        routes["sandbox."] = SandboxExecutor(
+        sandbox_executor = SandboxExecutor(
             sandbox_providers,
             evidence,
             observations,
             uow_factory,
             clock,
         )
+        routes["sandbox."] = sandbox_executor
+        routes["tool."] = GenericToolExecutor(uow_factory, sandbox_executor, clock)
     if mailbox is not None and registration_browser is not None:
         identities = IdentityFactory(uow_factory, vault, mailbox, clock)
         routes["registration."] = RegistrationExecutor(
@@ -335,6 +350,11 @@ def build_web_core(
             email_domain=email_domain,
         )
     executor: ActionExecutor = RoutedActionExecutor(routes) if len(routes) > 1 else http_executor
+    extension_checks = (
+        SandboxExtensionChecks(sandbox_providers[extension_backend], extension_backend, clock)
+        if sandbox_providers is not None and extension_backend in sandbox_providers
+        else None
+    )
     core = build_core(
         uow_factory,
         artifacts,
@@ -347,13 +367,21 @@ def build_web_core(
         analyst=analyst,
         vault=vault,
         database_pool=database_pool,
+        action_kinds=(
+            "http.request",
+            "protocol.http2",
+            "protocol.websocket",
+            "protocol.sse",
+            *(("browser.capture",) if browser_engine is not None else ()),
+        ),
+        extension_checks=extension_checks,
     )
     publications = None
-    if sandbox_providers is not None and extension_backend in sandbox_providers:
+    if extension_checks is not None:
         publications = ExtensionPublicationService(
             uow_factory,
             ExtensionRegistry(),
-            SandboxExtensionChecks(sandbox_providers[extension_backend], extension_backend, clock),
+            extension_checks,
             clock,
         )
     replay = ReplayService(uow_factory, clock)

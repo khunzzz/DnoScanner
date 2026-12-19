@@ -46,7 +46,7 @@ LLM выключена по умолчанию.
 
 | Переменная | Значение по умолчанию | Назначение |
 |---|---|---|
-| `DNOSCANNER_AGENTS__ENABLED` | `false` | Включает planner, analyst и agent-based режимы. |
+| `DNOSCANNER_AGENTS__ENABLED` | `false` | Включает planner, analyst, independent verifier и agent-based режимы. |
 | `DNOSCANNER_AGENTS__KIND` | `local` | `local`, `openrouter`, `deepseek`, `glm`, `kimi`, `kimi-subscription`, `glm-subscription`. |
 | `DNOSCANNER_AGENTS__MODEL` | пусто | Имя модели; обязательно при включённом провайдере. |
 | `DNOSCANNER_AGENTS__API_KEY` | не задан | Ключ удалённого провайдера; хранится как `SecretStr`. |
@@ -107,7 +107,7 @@ export DNOSCANNER_TELEMETRY__EXPORT_INTERVAL_MS=10000
 | `DNOSCANNER_TELEMETRY__SERVICE_NAME` | `dnoscanner` | Имя сервиса в telemetry. |
 | `DNOSCANNER_TELEMETRY__EXPORT_INTERVAL_MS` | `10000` | От 100 до 300000 ms. |
 
-Raw HTTP/DB payload auto-instrumentation не включается этой настройкой.
+Raw HTTP/DB payload auto-instrumentation не включается этой настройкой. Для оценки стоимости autonomous режима экспортируются фактические input/output tokens, provider cache reads/writes и число planning rounds, пропущенных без LLM (`dnoscanner.planning.skipped_llm_calls`).
 
 ## Browser
 

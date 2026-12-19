@@ -123,6 +123,8 @@ DNS использует `workspace.interaction.oob.example` как QNAME. SMTP 
 
 ## Dead-letter в outbox
 
+`worker run` запускает outbox relay вместе с Temporal worker. Relay преобразует значимые observation/finding/verification events в signals autonomous workflow. Отсутствие уже завершённого workflow считается нормальным завершением delivery; временная недоступность Temporal использует retry/dead-letter механизм.
+
 1. Посмотрите события:
 
 ```bash

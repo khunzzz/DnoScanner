@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import timedelta
 from uuid import uuid4
 
@@ -10,6 +11,7 @@ from temporalio.exceptions import ChildWorkflowError
 from temporalio.workflow import ParentClosePolicy
 
 from dnoscanner.application.autonomous import AutonomousService
+from dnoscanner.application.verification import VerificationResult
 from dnoscanner.contracts.workflows import (
     AutonomousRoundResult,
     AutonomousWorkflowInput,
@@ -17,10 +19,13 @@ from dnoscanner.contracts.workflows import (
     IntentCompletion,
     IntentWorkflowInput,
     IntentWorkflowResult,
+    VerificationWorkflowInput,
 )
+from dnoscanner.domain.finding import VerificationState
 from dnoscanner.domain.ledger import ExecutionState
 from dnoscanner.domain.planning import CompletionStatus
 
+from .verification import VerificationWorkflow
 from .workflows import IntentWorkflow
 
 
@@ -43,8 +48,11 @@ class AutonomousWorkflow:
         self._rounds = 0
         self._completed = 0
         self._failed = 0
+        self._completed_verifications = 0
+        self._confirmed_findings = 0
         self._paused = False
         self._aborted = False
+        self._notified = False
         self._state = CompletionStatus.IN_PROGRESS
         self._children: dict[str, workflow.ChildWorkflowHandle[IntentWorkflow, IntentWorkflowResult]] = {}
 
@@ -55,6 +63,7 @@ class AutonomousWorkflow:
             await workflow.wait_condition(lambda: not self._paused or self._aborted)
             if self._aborted:
                 break
+            self._notified = False
             result = await workflow.execute_activity(
                 "round",
                 input,
@@ -72,6 +81,8 @@ class AutonomousWorkflow:
                     start_to_close_timeout=timedelta(seconds=30),
                     retry_policy=RetryPolicy(maximum_attempts=3),
                 )
+            if result.verifications:
+                await self._execute_verifications(result.verifications)
             if result.status in {
                 CompletionStatus.COMPLETED,
                 CompletionStatus.COMPLETED_WITH_GAPS,
@@ -79,7 +90,13 @@ class AutonomousWorkflow:
                 CompletionStatus.ABORTED,
             }:
                 break
-            await workflow.sleep(timedelta(seconds=input.round_interval_seconds))
+            if result.submissions or result.verifications:
+                continue
+            with contextlib.suppress(TimeoutError):
+                await workflow.wait_condition(
+                    lambda: self._notified or self._aborted,
+                    timeout=timedelta(seconds=input.round_interval_seconds),
+                )
         if self._aborted:
             for handle in self._children.values():
                 handle.cancel()
@@ -116,6 +133,35 @@ class AutonomousWorkflow:
 
         return tuple(await asyncio.gather(*(wait_for_child(submission, handle) for submission, handle in handles)))
 
+    async def _execute_verifications(self, submissions: tuple[VerificationWorkflowInput, ...]) -> None:
+        handles = []
+        for submission in submissions:
+            handle = await workflow.start_child_workflow(
+                VerificationWorkflow.run,
+                submission,
+                id=f"verification-{submission.run_id}",
+                parent_close_policy=ParentClosePolicy.REQUEST_CANCEL,
+            )
+            handles.append(handle)
+
+        async def wait_for_verification(
+            handle: workflow.ChildWorkflowHandle[VerificationWorkflow, VerificationResult],
+        ) -> None:
+            try:
+                outcome = await handle
+            except ChildWorkflowError:
+                return
+            self._completed_verifications += 1
+            if outcome.finding.verification == VerificationState.CONFIRMED:
+                self._confirmed_findings += 1
+
+        await asyncio.gather(*(wait_for_verification(handle) for handle in handles))
+
+    @workflow.signal
+    def notify(self, reason: str = "state_changed") -> None:
+        del reason
+        self._notified = True
+
     @workflow.update
     async def pause(self) -> str:
         self._paused = True
@@ -141,6 +187,8 @@ class AutonomousWorkflow:
             rounds=self._rounds,
             completed_intents=self._completed,
             failed_intents=self._failed,
+            completed_verifications=self._completed_verifications,
+            confirmed_findings=self._confirmed_findings,
             paused=self._paused,
             aborted=self._aborted,
             state=self._state,

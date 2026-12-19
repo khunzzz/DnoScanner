@@ -22,6 +22,8 @@ from dnoscanner.domain.planning import PlanningState
 from dnoscanner.domain.policy import ApprovalRequest
 from dnoscanner.domain.publication import ExtensionPublication
 from dnoscanner.domain.source import SourceSnapshot
+from dnoscanner.domain.target import TargetProfile
+from dnoscanner.domain.tools import ToolLock
 from dnoscanner.domain.traffic import TrafficAnnotation
 from dnoscanner.domain.verification import VerificationRun
 from dnoscanner.domain.worker import WorkerRegistration
@@ -70,6 +72,8 @@ class UnitOfWork(Protocol):
     web_imports: AggregateRepository[WebImportReceipt]
     graphs: GraphRepository
     publications: AggregateRepository[ExtensionPublication]
+    tool_locks: AggregateRepository[ToolLock]
+    target_profiles: AggregateRepository[TargetProfile]
     source_snapshots: AggregateRepository[SourceSnapshot]
     oob_interactions: AggregateRepository[OOBInteraction]
     workers: AggregateRepository[WorkerRegistration]

@@ -86,6 +86,21 @@ def test_web_analysis_help() -> None:
     assert "--source-map" in result.output
 
 
+def test_findings_and_engagement_report_help() -> None:
+    for command in (
+        ["finding", "submit", "--help"],
+        ["finding", "list", "--help"],
+        ["finding", "validate", "--help"],
+        ["finding", "retest", "--help"],
+        ["engagement", "report", "--help"],
+        ["tool", "install", "--help"],
+        ["tool", "run", "--help"],
+        ["target-profile", "refresh", "--help"],
+    ):
+        result = CliRunner().invoke(cli, command)
+        assert result.exit_code == 0
+
+
 def test_doctor() -> None:
     result = CliRunner().invoke(cli, ["doctor"])
 

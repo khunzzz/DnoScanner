@@ -2,22 +2,27 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from dnoscanner.application.errors import AggregateNotFound
 from dnoscanner.application.planning import PlanningService
 from dnoscanner.application.unit_of_work import UnitOfWork
+from dnoscanner.application.verification import VerificationService
 from dnoscanner.contracts.events import EventEnvelope
 from dnoscanner.contracts.workflows import (
     AutonomousRoundResult,
     AutonomousWorkflowInput,
     IntentCompletion,
     IntentWorkflowInput,
+    VerificationWorkflowInput,
 )
 from dnoscanner.domain.budget import BudgetAccount, Usage
 from dnoscanner.domain.engagement import Origin
 from dnoscanner.domain.execution import Action
+from dnoscanner.domain.finding import FindingLifecycle
+from dnoscanner.domain.ids import FindingId
 from dnoscanner.domain.ledger import ExecutionState
+from dnoscanner.domain.verification import RunState, VerificationProfile
 from dnoscanner.ports.clock import Clock
 
 
@@ -26,10 +31,12 @@ class AutonomousService:
         self,
         uow_factory: Callable[[], UnitOfWork],
         planning: PlanningService,
+        verification: VerificationService,
         clock: Clock,
     ) -> None:
         self._uow_factory = uow_factory
         self._planning = planning
+        self._verification = verification
         self._clock = clock
 
     async def round(
@@ -52,9 +59,11 @@ class AutonomousService:
                 [await self._submission(uow, input, budget, intent_id) for intent_id in result.accepted_intent_ids]
             )
             await uow.commit()
+        verifications = await self._verification_submissions(input)
         return AutonomousRoundResult(
             status=result.decision.status,
             submissions=submissions,
+            verifications=verifications,
             planner_called=result.planner_called,
             state_hash=result.state_hash,
             reason=result.decision.reason,
@@ -100,6 +109,54 @@ class AutonomousService:
                 )
             await uow.commit()
 
+    async def _verification_submissions(
+        self,
+        input: AutonomousWorkflowInput,
+    ) -> tuple[VerificationWorkflowInput, ...]:
+        async with self._uow_factory() as uow:
+            findings = await uow.findings.list(input.workspace_id, input.engagement_id)
+            runs = await uow.verification_runs.list(input.workspace_id, input.engagement_id)
+            await uow.commit()
+        result = []
+        for finding in findings:
+            if finding.lifecycle == FindingLifecycle.CANDIDATE:
+                result.append(await self._verification_submission(input, finding.id))
+                continue
+            if finding.lifecycle != FindingLifecycle.VALIDATING:
+                continue
+            active = [run for run in runs if run.finding_id == finding.id and run.state == RunState.RUNNING]
+            if active:
+                run = max(active, key=lambda item: item.created_at)
+                result.append(
+                    VerificationWorkflowInput(
+                        workspace_id=input.workspace_id,
+                        run_id=run.id,
+                        expected_run_version=run.version,
+                        profile=VerificationProfile("generic", 1),
+                        actor="autonomous-verifier",
+                    )
+                )
+        return tuple(result)
+
+    async def _verification_submission(
+        self,
+        input: AutonomousWorkflowInput,
+        finding_id: FindingId,
+    ) -> VerificationWorkflowInput:
+        run = await self._verification.start_validation(
+            input.workspace_id,
+            finding_id,
+            actor="autonomous-verifier",
+            correlation_id=uuid4(),
+        )
+        return VerificationWorkflowInput(
+            workspace_id=input.workspace_id,
+            run_id=run.id,
+            expected_run_version=run.version,
+            profile=VerificationProfile("generic", 1),
+            actor="autonomous-verifier",
+        )
+
     async def _submission(
         self,
         uow: UnitOfWork,
@@ -130,7 +187,9 @@ class AutonomousService:
             budget_version=budget.version,
             estimate=Usage(actions=1, side_effects=int(intent.action.side_effecting)),
             origin=origin,
-            requires_approval=intent.action.side_effecting,
+            requires_approval=(
+                intent.action.side_effecting or intent.action.parameters.get("noise_profile") == "aggressive"
+            ),
             actor="autonomous-planner",
         )
 

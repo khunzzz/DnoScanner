@@ -33,6 +33,7 @@ def test_nested_sensitive_fields_are_redacted() -> None:
 def test_metrics_use_noop_provider_by_default() -> None:
     metrics = CoreMetrics()
     metrics.planning_round(2)
+    metrics.planning_skipped("unchanged_state")
     metrics.outbox_claimed(1)
     metrics.outbox_published(1)
     metrics.context_compiled(100, 2)

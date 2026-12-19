@@ -40,6 +40,8 @@ WorkerId = NewType("WorkerId", UUID)
 OOBInteractionId = NewType("OOBInteractionId", UUID)
 SourceSnapshotId = NewType("SourceSnapshotId", UUID)
 PublicationId = NewType("PublicationId", UUID)
+ToolLockId = NewType("ToolLockId", UUID)
+TargetProfileId = NewType("TargetProfileId", UUID)
 CleanupId = NewType("CleanupId", UUID)
 InterceptId = NewType("InterceptId", UUID)
 

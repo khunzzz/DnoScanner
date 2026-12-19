@@ -97,6 +97,11 @@ uv run pytest -m benchmark --benchmark-json=benchmark.json
 Component и integration tests покрывают:
 
 - execution ledger, budgets, scope revalidation и `unknown_outcome`;
+- template-aware Action Catalog и отклонение unknown model references;
+- immutable workspace tool locks, pinned generic sandbox execution и bounded scanner parsers;
+- versioned TargetProfile projection;
+- autonomous finding verification, goal proofs и Temporal recovery;
+- redacted bounded evidence для concrete verifier;
 - OOB HTTP, DNS и SMTP interactions;
 - model capability probes и typed provider failures;
 - extension provenance, sandboxed checks, canary и rollback;

@@ -89,3 +89,20 @@ def register(cli: click.Group) -> None:
 
         result = asyncio.run(run())
         _emit(ctx, result, summary=f"{result.id} {result.state.value}")
+
+    @engagement.command("report")
+    @click.option("--format", "formats", default="json,md,html,zip")
+    @click.option("--output", type=click.Path(file_okay=False, path_type=Path), default=Path())
+    @click.pass_context
+    def engagement_report(ctx: click.Context, formats: str, output: Path) -> None:
+        state = _state(ctx)
+        workspace_id, engagement_id = _ids(state)
+        requested = tuple(item.strip() for item in formats.split(",") if item.strip())
+        exported = asyncio.run(_container(state).reporting.export(workspace_id, engagement_id, requested))
+        output.mkdir(parents=True, exist_ok=True)
+        paths = []
+        for format_name, payload in exported.items():
+            path = output / f"engagement-{engagement_id}.{format_name}"
+            path.write_bytes(payload)
+            paths.append(str(path))
+        _emit(ctx, {"files": paths})

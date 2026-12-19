@@ -74,6 +74,9 @@ class TaskSpec(BaseModel):
     input_artifacts: tuple[ArtifactRef, ...] = ()
     secret_refs: tuple[SecretRef, ...] = ()
     memory_id: UUID | None = None
+    tool_name: str | None = None
+    tool_version: str | None = None
+    output_parser: str = "none"
     created_at: datetime
 
     @field_validator("network", mode="before")
@@ -91,6 +94,10 @@ class TaskSpec(BaseModel):
         for reference in self.secret_refs:
             if reference.engagement_id != self.engagement_id:
                 raise ValueError("Secret belongs to another engagement")
+        if (self.tool_name is None) != (self.tool_version is None):
+            raise ValueError("Tool name and version must be set together")
+        if self.output_parser not in {"none", "nuclei-jsonl", "nmap-xml", "httpx-jsonl", "ffuf-json"}:
+            raise ValueError("Unsupported tool output parser")
         return self
 
     @property
@@ -107,6 +114,9 @@ class TaskSpec(BaseModel):
                 "input_artifacts": [item.sha256.value for item in self.input_artifacts],
                 "secret_refs": [item.key for item in self.secret_refs],
                 "memory_id": str(self.memory_id) if self.memory_id else None,
+                "tool_name": self.tool_name,
+                "tool_version": self.tool_version,
+                "output_parser": self.output_parser,
             },
         )
 

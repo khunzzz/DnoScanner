@@ -76,7 +76,10 @@ Domain не импортирует application или infrastructure. Applicatio
 | Engagement Service | Workspace, engagement, goals и lifecycle | `application/engagements.py` |
 | Action Service | Intent/action, policy, approvals, budgets | `application/actions.py` |
 | Planning Service | Planning round, dedup, state hash, shadow mode | `application/planning.py` |
-| Autonomous Service | Повторяющиеся rounds и completion | `application/autonomous.py` |
+| Action Catalog | Доступные action schemas, request templates и locked tools для planner | `application/action_catalog.py` |
+| Workspace Tools | Валидация manifests, immutable tools.lock и tool submissions | `application/tools.py` |
+| Target Profile | Компактная версионированная projection цели и capabilities | `application/target_profile.py` |
+| Autonomous Service | Event-driven rounds, verification dispatch и completion | `application/autonomous.py` |
 | Observation Service | Observations, graph и coverage updates | `application/observations.py` |
 | Replay Service | Request templates и активные replay submissions | `application/replay.py` |
 | Session Broker | Сессии, storage state и secret references | `application/sessions.py` |
@@ -125,7 +128,7 @@ Operator или Planner
 - `EngagementWorkflow` — lifecycle engagement;
 - `IntentWorkflow` — approval, dispatch, execution и completion одного intent;
 - `VerificationWorkflow` — проверка finding;
-- `AutonomousWorkflow` — planning rounds, timers, pause/resume/abort.
+- `AutonomousWorkflow` — planning rounds, event wake-ups, heartbeat fallback, verification children, pause/resume/abort.
 
 Файлы находятся в `dnoscanner/infrastructure/temporal/`.
 
@@ -191,7 +194,9 @@ Events и observations
   → следующий round
 ```
 
-`PlanningState` хранит state hash. Повторный вызов с неизменным состоянием не создаёт новый LLM request без `--force`.
+`PlanningState` хранит state hash. Повторный вызов с неизменным состоянием не создаёт новый LLM request без `--force`. `worker run` публикует значимые domain events из PostgreSQL outbox как Temporal signals; bursts coalesce в одно wake-up. После завершённых intents или verifications следующий round выполняется сразу, а heartbeat остаётся fallback.
+
+`ActionCatalog` добавляет в контекст только доступные action kinds, JSON Schemas и реальные request template references. PydanticAI adapter отклоняет unknown actions, невалидные parameters и чужие template IDs до создания domain intent.
 
 `ContextCompiler` заново собирает `ContextPacket` из role, goals, constraints, coverage, observations, evidence references и allowed tools. Intent и constraints сохраняются при token trimming. Повторные observations и artifact slices дедуплицируются; compaction metrics измеряют сохранность references.
 
@@ -235,6 +240,8 @@ handling:     open / fixed / reopened / risk_accepted / duplicate
 - demonstrated impact отделён от потенциального;
 - counterevidence и reproduction attempts сохранены.
 
+Planner может создать candidate только со ссылками на существующие assets, goals и evidence. Autonomous workflow запускает `VerificationWorkflow` для новых и восстановленных candidates. Concrete verifier получает redacted, bounded evidence после детерминированной валидации. Подтверждение finding атомарно записывает goal proofs для связанных goals; следующий planning round вычисляет completion без дополнительного LLM-вызова.
+
 Retest создаёт новые evidence и lineage. Смена target build помечает старые evidence как stale, не переписывая прошлый результат.
 
 CVSS score вычисляется детерминированной библиотекой из vector. Rationale и business risk хранятся отдельно. Evidence ZIP имеет manifest и проверяется офлайн без запущенного DnoScanner.
@@ -247,6 +254,7 @@ CVSS score вычисляется детерминированной библи�
 - WebSocket/SSE — protocol adapters;
 - browser — Playwright host или sandboxed executor;
 - shell — Docker, gVisor или Firecracker;
+- locked tools — generic manifest executor поверх того же sandbox path;
 - registration — browser + mailbox provider.
 
 Sandbox TaskSpec содержит pinned image digest, command, targets, resources, timeout, secret references и network profile. Docker/gVisor profile использует read-only root, non-root UID, dropped capabilities, resource limits и `network=none` или scoped egress.
@@ -269,6 +277,10 @@ validation and canary commands
 ```
 
 Публикация проходит schema/static checks, sandboxed validation, canary и rollback states. Resolved versions фиксируются, чтобы live update не менял уже исполняющийся сценарий.
+
+Для executable tools manifest дополнительно содержит backend, argv без shell, output parser, network profile, timeout и side-effecting flag. Workspace сохраняет immutable `ToolLock`: каждая ревизия содержит canonical manifests и SHA-256. `tool run` и planner action хранят `lock_id`, name и version, поэтому обновление current lock не влияет на уже выбранный action. `GenericToolExecutor` преобразует его в обычный sandbox `TaskSpec`; raw outputs сохраняются как evidence, а Nuclei/Nmap/httpx/ffuf parsers создают bounded observations без передачи полного output модели.
+
+`TargetProfile` — пересчитываемая projection scope, origins, protocols, roles, risk areas и capabilities. Она версионируется по semantic state hash и добавляется в planner context отдельной компактной секцией.
 
 Knowledge adapters поддерживают PostgreSQL FTS, pgvector schema mapping и MCP JSON-RPC. Secrets источников хранятся как vault references. Внешние запросы имеют отдельный disclosure policy.
 

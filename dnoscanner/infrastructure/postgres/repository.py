@@ -37,6 +37,8 @@ from dnoscanner.domain.policy import ApprovalRequest
 from dnoscanner.domain.publication import ExtensionPublication
 from dnoscanner.domain.session import Session
 from dnoscanner.domain.source import SourceSnapshot
+from dnoscanner.domain.target import TargetProfile
+from dnoscanner.domain.tools import ToolLock
 from dnoscanner.domain.traffic import TrafficAnnotation
 from dnoscanner.domain.verification import VerificationRun
 from dnoscanner.domain.worker import WorkerRegistration
@@ -461,6 +463,8 @@ class PostgresUnitOfWork:
     web_imports: AggregateRepository[WebImportReceipt]
     graphs: GraphRepository
     publications: AggregateRepository[ExtensionPublication]
+    tool_locks: AggregateRepository[ToolLock]
+    target_profiles: AggregateRepository[TargetProfile]
     source_snapshots: AggregateRepository[SourceSnapshot]
     oob_interactions: AggregateRepository[OOBInteraction]
     workers: AggregateRepository[WorkerRegistration]
@@ -516,6 +520,8 @@ class PostgresUnitOfWork:
         self.publications = PostgresRepository[ExtensionPublication](
             connection, "extension_publication", ExtensionPublication, True
         )
+        self.tool_locks = PostgresRepository[ToolLock](connection, "tool_lock", ToolLock, False)
+        self.target_profiles = PostgresRepository[TargetProfile](connection, "target_profile", TargetProfile, True)
         self.source_snapshots = PostgresRepository[SourceSnapshot](connection, "source_snapshot", SourceSnapshot, True)
         self.oob_interactions = PostgresRepository[OOBInteraction](connection, "oob_interaction", OOBInteraction, True)
         self.workers = PostgresRepository[WorkerRegistration](connection, "worker", WorkerRegistration, True)

@@ -5,6 +5,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from dnoscanner.contracts.sandbox import NetworkProfile, SandboxBackend
 from dnoscanner.domain.common import canonical_json
 
 
@@ -30,6 +31,40 @@ class ResourceNeeds(BaseModel):
     network: bool = False
 
 
+class ToolExecution(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    backend: SandboxBackend = SandboxBackend.GVISOR
+    command: tuple[str, ...]
+    output_parser: str = "none"
+    output_name: str = "result.txt"
+    network: NetworkProfile = NetworkProfile()
+    timeout_seconds: float = Field(60, ge=1, le=3600)
+    side_effecting: bool = False
+
+    @field_validator("command")
+    @classmethod
+    def validate_command(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not value or any(not item or "\x00" in item for item in value):
+            raise ValueError("Tool command must be non-empty")
+        return value
+
+    @field_validator("output_name")
+    @classmethod
+    def validate_output_name(cls, value: str) -> str:
+        if not value or value in {".", ".."} or "/" in value or "\\" in value:
+            raise ValueError("Tool output name must be a file name")
+        return value
+
+    @field_validator("output_parser")
+    @classmethod
+    def validate_parser(cls, value: str) -> str:
+        allowed = {"none", "nuclei-jsonl", "nmap-xml", "httpx-jsonl", "ffuf-json"}
+        if value not in allowed:
+            raise ValueError(f"Unsupported tool output parser: {value}")
+        return value
+
+
 class ExtensionManifest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -45,6 +80,7 @@ class ExtensionManifest(BaseModel):
     platforms: tuple[str, ...]
     image_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     compatibility: CompatibilityRange = Field(default_factory=CompatibilityRange)
+    execution: ToolExecution | None = None
 
     @field_validator("version")
     @classmethod

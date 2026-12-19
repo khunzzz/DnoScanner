@@ -12,6 +12,7 @@ Python 3.12, PostgreSQL и Temporal. LLM подключается опциона
 - Анализ JavaScript, source maps и Python-кода.
 - Playwright, Docker, gVisor и Firecracker с ограничениями сети и ресурсов.
 - Автономное планирование, бюджеты, approvals и управление выполнением.
+- Workspace tool manifests, immutable tools.lock, TargetProfile и sandboxed generic execution.
 - Immutable evidence, CVSS, отчёты и офлайн-проверка ZIP.
 - Backup/restore, OpenTelemetry, OIDC и mTLS.
 

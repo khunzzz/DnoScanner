@@ -227,6 +227,10 @@ uv run dnoscanner run abort
 
 В Textual dashboard клавиши `p`, `r`, `x` означают pause, resume и abort; `q` закрывает экран.
 
+Planner видит каталог доступных actions и реальные request template IDs. Неизменное состояние пропускает LLM-вызов. После observations autonomous workflow просыпается через domain event; `--interval` остаётся heartbeat fallback.
+
+Finding candidates, предложенные planner, автоматически проходят детерминированную validation и настроенный verifier. Подтверждение записывает goal proofs и позволяет завершить engagement без отдельного LLM-запроса. Raw sensitive evidence не отправляется verifier: используются redacted версии и ограниченные текстовые slices.
+
 ### FreeHand
 
 FreeHand даёт LLM shell-first режим в sandbox с фиксированным image, бюджетом и явным подтверждением полномочий:
@@ -306,6 +310,28 @@ uv run dnoscanner sandbox run \
 
 Входные artifacts передаются через повторяемый `--input-artifact UUID`, секреты — через `--secret ID:VERSION`. Неподдерживаемая backend capability останавливает задачу; незаметного перехода на менее изолированный backend нет.
 
+## Workspace tools и TargetProfile
+
+Executable tool описывается `ExtensionManifest` с полем `execution`: pinned image, backend, argv, parser, network и side-effecting. Полный JSON-пример и placeholders находятся в [CLI reference](cli.md#workspace-tools-и-targetprofile).
+
+```bash
+uv run dnoscanner tool install ./nuclei.json
+uv run dnoscanner tool list
+uv run dnoscanner tool run nuclei --version 1.0.0 \
+  --target https://target.example --input '{}' --budget "$BUDGET_ID" --wait
+```
+
+Каждый `tools.lock` immutable. Planner получает текущие tools через Action Catalog, а action фиксирует lock ID и tool version. Для повторяемого запуска можно передать `--lock` и `--idempotency-key`. Новый tool не требует изменения domain core.
+
+TargetProfile собирается из scope, templates, traffic, observations, coverage и current lock:
+
+```bash
+uv run dnoscanner target-profile refresh
+uv run dnoscanner target-profile show
+```
+
+Planning автоматически обновляет профиль перед round. Полный scanner output остаётся в evidence; в model context попадают только нормализованные observations и компактный профиль.
+
 ## Автоматическая регистрация
 
 Для lab mailbox включите Mailpit или IMAP по [инструкции](configuration.md#mailbox). Registration также использует browser и Temporal:
@@ -321,6 +347,49 @@ uv run dnoscanner register run http://127.0.0.1:8080/register \
 Действие требует approval. OTP и links извлекаются детерминированно; confirmation link принимается только в scope. CAPTCHA, WebAuthn и anti-bot challenge передаются оператору через operator handoff.
 
 ## Findings и отчёты
+
+### Просмотр, submission и verification
+
+```bash
+uv run dnoscanner finding list
+uv run dnoscanner finding show FINDING_ID
+```
+
+Для ручного candidate подготовьте JSON:
+
+```json
+{
+  "asset_ids": ["ASSET_UUID"],
+  "goal_ids": ["GOAL_UUID"],
+  "root_cause": "Missing object ownership check",
+  "vulnerability_class": "authorization",
+  "affected_component": "orders API",
+  "title": "Cross-role object read",
+  "summary": "User B received user A's object",
+  "remediation": "Enforce ownership on every object access",
+  "demonstrated_impact": "Private order fields were disclosed",
+  "evidence": [
+    {"evidence_id": "BASELINE_EVIDENCE_UUID", "role": "baseline"},
+    {"evidence_id": "PROOF_EVIDENCE_UUID", "role": "proof"},
+    {"evidence_id": "VERIFICATION_EVIDENCE_UUID", "role": "verification"},
+    {"evidence_id": "CONTROL_EVIDENCE_UUID", "role": "negative_control"}
+  ]
+}
+```
+
+```bash
+uv run dnoscanner finding submit ./finding.json
+uv run dnoscanner finding validate FINDING_ID --target-build build-1 --wait
+uv run dnoscanner finding retest FINDING_ID PARENT_RUN_ID --target-build build-2 --wait
+```
+
+Verifier использует тот же включённый agent provider. До вызова модели Finding Validator проверяет ownership, hashes, quotes, scope, roles и build. Невалидный candidate завершается `inconclusive` без LLM-вызова.
+
+Полный engagement report:
+
+```bash
+uv run dnoscanner engagement report --format json,md,html,zip,sarif,har --output ./report
+```
 
 ### CVSS
 

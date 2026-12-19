@@ -83,6 +83,10 @@ class CoreMetrics:
             "dnoscanner.planning.accepted_intents",
             description="Intents accepted by deterministic planning",
         )
+        self._planning_skips: Counter = meter.create_counter(
+            "dnoscanner.planning.skipped_llm_calls",
+            description="Planning rounds that did not require an LLM call",
+        )
         self._context_tokens: Counter = meter.create_counter(
             "dnoscanner.context.estimated_tokens",
             description="Estimated tokens in compiled contexts",
@@ -115,6 +119,10 @@ class CoreMetrics:
             "dnoscanner.llm.cost_minor",
             description="Model cost in minor currency units",
         )
+        self._llm_cache_tokens: Counter = meter.create_counter(
+            "dnoscanner.llm.cache_tokens",
+            description="Provider-reported cache reads and writes",
+        )
         self._llm_duration: Histogram = meter.create_histogram(
             "dnoscanner.llm.duration_ms",
             description="Model call duration in milliseconds",
@@ -129,6 +137,9 @@ class CoreMetrics:
     def planning_round(self, accepted_intents: int) -> None:
         self._planning_rounds.add(1)
         self._accepted_intents.add(accepted_intents)
+
+    def planning_skipped(self, reason: str) -> None:
+        self._planning_skips.add(1, {"reason": reason})
 
     def context_compiled(self, token_estimate: int, slices: int) -> None:
         self._context_tokens.add(token_estimate)
@@ -150,4 +161,6 @@ class CoreMetrics:
         self._llm_tokens.add(telemetry.input_tokens, {**attributes, "direction": "input"})
         self._llm_tokens.add(telemetry.output_tokens, {**attributes, "direction": "output"})
         self._llm_cost.add(telemetry.cost_minor, attributes)
+        self._llm_cache_tokens.add(telemetry.cache_read_tokens, {**attributes, "direction": "read"})
+        self._llm_cache_tokens.add(telemetry.cache_write_tokens, {**attributes, "direction": "write"})
         self._llm_duration.record(telemetry.duration_ms, attributes)

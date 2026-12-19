@@ -47,6 +47,7 @@ async def setup(
     verifier: FakeVerifier,
     *,
     forged_quote: bool = False,
+    link_goal: bool = False,
 ):
     engagement = running_engagement(scope, now)
     store = LocalArtifactStore(tmp_path)
@@ -54,7 +55,12 @@ async def setup(
     if forged_quote:
         proof = next(item for item in evidence.values() if item.role == EvidenceRole.PROOF)
         evidence[proof.id] = replace(proof, quote=EvidenceQuote("forged", 0, 6))
-    finding = replace(finding, lifecycle=FindingLifecycle.CANDIDATE, version=2)
+    finding = replace(
+        finding,
+        lifecycle=FindingLifecycle.CANDIDATE,
+        version=2,
+        goal_ids=(engagement.goals[0].id,) if link_goal else (),
+    )
     state = InMemoryState()
     async with InMemoryUnitOfWork(state) as uow:
         await uow.engagements.add(engagement.workspace_id, engagement)
@@ -69,7 +75,7 @@ async def setup(
         FindingValidator(store),
         verifier,
     )
-    return service, engagement, finding
+    return service, engagement, finding, state
 
 
 @pytest.mark.asyncio
@@ -80,7 +86,7 @@ async def test_independent_confirmation_and_retest_lineage(
     tmp_path: Path,
 ) -> None:
     verifier = FakeVerifier()
-    service, engagement, finding = await setup(scope, now, asset_id, tmp_path, verifier)
+    service, engagement, finding, _ = await setup(scope, now, asset_id, tmp_path, verifier)
 
     run = await service.start_validation(
         engagement.workspace_id,
@@ -139,7 +145,7 @@ async def test_invalid_evidence_is_inconclusive_without_llm(
     tmp_path: Path,
 ) -> None:
     verifier = FakeVerifier()
-    service, engagement, finding = await setup(scope, now, asset_id, tmp_path, verifier, forged_quote=True)
+    service, engagement, finding, _ = await setup(scope, now, asset_id, tmp_path, verifier, forged_quote=True)
     run = await service.start_validation(
         engagement.workspace_id,
         finding.id,
@@ -172,7 +178,7 @@ async def test_verifier_can_reject_valid_evidence(
     tmp_path: Path,
 ) -> None:
     verifier = FakeVerifier(Verdict.REJECTED)
-    service, engagement, finding = await setup(scope, now, asset_id, tmp_path, verifier)
+    service, engagement, finding, _ = await setup(scope, now, asset_id, tmp_path, verifier)
     run = await service.start_validation(
         engagement.workspace_id,
         finding.id,
@@ -193,3 +199,45 @@ async def test_verifier_can_reject_valid_evidence(
     assert result.finding.verification == VerificationState.REJECTED
     assert result.run.state == RunState.REJECTED
     assert result.verifier_called
+
+
+@pytest.mark.asyncio
+async def test_confirmation_records_linked_goal_proof_atomically(
+    scope: Scope,
+    now: datetime,
+    asset_id: AssetId,
+    tmp_path: Path,
+) -> None:
+    service, engagement, finding, state = await setup(
+        scope,
+        now,
+        asset_id,
+        tmp_path,
+        FakeVerifier(),
+        link_goal=True,
+    )
+    run = await service.start_validation(
+        engagement.workspace_id,
+        finding.id,
+        actor="verifier",
+        correlation_id=uuid4(),
+    )
+
+    result = await service.complete(
+        engagement.workspace_id,
+        run.id,
+        run.version,
+        VerificationProfile("generic", 1),
+        actor="verifier",
+        correlation_id=uuid4(),
+    )
+
+    assert result.run.target_build == "build-1"
+    async with InMemoryUnitOfWork(state) as uow:
+        states = await uow.planning.list(engagement.workspace_id, engagement.id)
+        await uow.commit()
+    assert len(states) == 1
+    assert states[0].goal_proofs[0].goal_id == engagement.goals[0].id
+    assert set(states[0].goal_proofs[0].evidence_ids) == {item.evidence_id for item in finding.evidence}
+    event = next(item for item in state.events if item.event_type == "verification.completed")
+    assert event.payload["proven_goal_ids"] == [str(engagement.goals[0].id)]

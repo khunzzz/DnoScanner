@@ -6,19 +6,22 @@ from dataclasses import asdict
 
 from pydantic import BaseModel, ConfigDict
 
+from dnoscanner.application.action_catalog import ActionCatalog
 from dnoscanner.application.compaction import ContextCompactor
 from dnoscanner.application.unit_of_work import UnitOfWork
 from dnoscanner.contracts.context import (
+    ActionCapability,
     ArtifactSlice,
     AssetReference,
     ContextOptimization,
     ContextSection,
     EvidenceReference,
     ObservationView,
+    RequestTemplateReference,
 )
 from dnoscanner.domain.brief import ResearchTask
 from dnoscanner.domain.budget import BudgetAccount
-from dnoscanner.domain.common import Fingerprint, canonical_json
+from dnoscanner.domain.common import Fingerprint, canonical_json, deterministic_id
 from dnoscanner.domain.coverage import CoverageRecord
 from dnoscanner.domain.engagement import Engagement
 from dnoscanner.domain.errors import InvariantViolation
@@ -26,8 +29,9 @@ from dnoscanner.domain.evidence import Evidence
 from dnoscanner.domain.execution import Intent, Observation
 from dnoscanner.domain.graphs import DomainGraph
 from dnoscanner.domain.hypothesis import Hypothesis, NegativeResult
-from dnoscanner.domain.ids import EvidenceId
+from dnoscanner.domain.ids import EvidenceId, TargetProfileId
 from dnoscanner.domain.planning import PlanningState
+from dnoscanner.domain.target import TargetProfile
 from dnoscanner.ports.agents import PlanningContext
 from dnoscanner.ports.artifacts import ArtifactStore, RangedArtifactStore
 
@@ -48,10 +52,12 @@ class ContextCompiler:
         *,
         max_slices: int = 12,
         slice_bytes: int = 2000,
+        action_kinds: tuple[str, ...] = (),
     ) -> None:
         self._artifacts = artifacts
         self._max_slices = max_slices
         self._slice_bytes = slice_bytes
+        self._action_catalog = ActionCatalog(action_kinds)
         self._compactor = ContextCompactor()
 
     async def compile(
@@ -88,6 +94,13 @@ class ContextCompiler:
             )
             for item in recent_observations
         )
+        profile_id = TargetProfileId(deterministic_id("dnoscanner.target-profile.v1", str(engagement.id)))
+        target_profile = await uow.target_profiles.get(engagement.workspace_id, profile_id)
+        locks = await uow.tool_locks.list(engagement.workspace_id, engagement.workspace_id)
+        tool_lock = max(locks, key=lambda item: item.version) if locks else None
+        templates = await uow.request_templates.list(engagement.workspace_id, engagement.id)
+        template_references = self._action_catalog.templates(templates)
+        actions = self._action_catalog.describe(templates, tool_lock)
         evidence = await uow.evidence.list(engagement.workspace_id, engagement.id)
         evidence_by_id = {item.id: item for item in evidence}
         redactions = {item.redaction_of: item for item in evidence if item.redaction_of is not None}
@@ -131,6 +144,9 @@ class ContextCompiler:
                     "intents": [asdict(intent) for intent in intents],
                     "budget": asdict(budget) if budget is not None else None,
                     "brief": asdict(latest_brief) if include_brief and latest_brief is not None else None,
+                    "actions": [item.model_dump(mode="json") for item in actions],
+                    "request_templates": [item.model_dump(mode="json") for item in template_references],
+                    "target_profile": asdict(target_profile) if target_profile is not None else None,
                     "negative_history": [asdict(item) for item in negative_history],
                     "pivot_reasons": list(pivot_reasons),
                     "signals": signal_state,
@@ -157,6 +173,9 @@ class ContextCompiler:
             pivot_reasons,
             constraints,
             assets,
+            actions,
+            template_references,
+            target_profile,
             research_queue,
             references,
             observations,
@@ -176,6 +195,9 @@ class ContextCompiler:
             pivot_reasons,
             constraints,
             assets,
+            actions,
+            template_references,
+            target_profile,
             research_queue,
             references,
             compacted_observations,
@@ -241,6 +263,9 @@ class ContextCompiler:
         pivot_reasons: tuple[str, ...],
         constraints: tuple[str, ...],
         assets: tuple[AssetReference, ...],
+        actions: tuple[ActionCapability, ...],
+        templates: tuple[RequestTemplateReference, ...],
+        target_profile: TargetProfile | None,
         research_queue: tuple[ResearchTask, ...],
         references: tuple[EvidenceReference, ...],
         observations: tuple[ObservationView, ...],
@@ -257,6 +282,9 @@ class ContextCompiler:
                 pivot_reasons,
                 constraints,
                 assets,
+                actions,
+                templates,
+                target_profile,
                 research_queue,
                 references,
                 observations,
@@ -279,6 +307,9 @@ class ContextCompiler:
                     token_budget=token_budget,
                     operator_constraints=constraints,
                     assets=assets,
+                    actions=actions,
+                    request_templates=templates,
+                    target_profile=target_profile,
                     research_queue=research_queue,
                     evidence=references,
                     observations=observations,
@@ -301,6 +332,9 @@ class ContextCompiler:
         pivot_reasons: tuple[str, ...],
         constraints: tuple[str, ...],
         assets: tuple[AssetReference, ...],
+        actions: tuple[ActionCapability, ...],
+        templates: tuple[RequestTemplateReference, ...],
+        target_profile: TargetProfile | None,
         research_queue: tuple[ResearchTask, ...],
         references: tuple[EvidenceReference, ...],
         observations: tuple[ObservationView, ...],
@@ -309,6 +343,9 @@ class ContextCompiler:
         values = (
             ("operator_goals", constraints),
             ("assets", [item.model_dump(mode="json") for item in assets]),
+            ("actions", [item.model_dump(mode="json") for item in actions]),
+            ("request_templates", [item.model_dump(mode="json") for item in templates]),
+            ("target_profile", asdict(target_profile) if target_profile is not None else None),
             ("research_queue", [asdict(item) for item in research_queue]),
             ("coverage", [asdict(item) for item in coverage]),
             ("hypotheses", [asdict(item) for item in hypotheses]),

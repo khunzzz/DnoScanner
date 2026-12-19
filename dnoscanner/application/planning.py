@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from dnoscanner.application.context import CompiledContext, ContextCompiler
 from dnoscanner.application.errors import AggregateNotFound, OptimisticConcurrencyError
+from dnoscanner.application.findings import FindingService
+from dnoscanner.application.target_profile import TargetProfileService
 from dnoscanner.application.unit_of_work import UnitOfWork
 from dnoscanner.contracts.context import ContextOptimization, LLMCallTelemetry
 from dnoscanner.contracts.events import EventEnvelope
@@ -20,7 +22,16 @@ from dnoscanner.domain.errors import InvariantViolation
 from dnoscanner.domain.execution import Intent, IntentState
 from dnoscanner.domain.graphs import DomainGraph
 from dnoscanner.domain.hypothesis import Hypothesis, NegativeResult
-from dnoscanner.domain.ids import BudgetId, EngagementId, EvidenceId, GoalId, IntentId, PlanningId, WorkspaceId
+from dnoscanner.domain.ids import (
+    BudgetId,
+    EngagementId,
+    EvidenceId,
+    FindingId,
+    GoalId,
+    IntentId,
+    PlanningId,
+    WorkspaceId,
+)
 from dnoscanner.domain.planning import (
     CompletionDecision,
     CompletionPolicy,
@@ -74,11 +85,13 @@ class PlanningResult(BaseModel):
     planner_called: bool
     accepted_intent_ids: tuple[IntentId, ...]
     duplicate_count: int
+    candidate_finding_ids: tuple[FindingId, ...] = ()
     state_hash: Fingerprint
     shadow: bool = False
     telemetry: LLMCallTelemetry | None = None
     proposal_hypotheses: int = Field(0, ge=0)
     proposal_intents: int = Field(0, ge=0)
+    proposal_findings: int = Field(0, ge=0)
     optimization: ContextOptimization | None = None
     planner_failure: PlannerFailureKind | None = None
 
@@ -93,16 +106,20 @@ class PlanningService:
         artifacts: ArtifactStore | None = None,
         context_compiler: ContextCompiler | None = None,
         shadow_mode: bool = False,
+        action_kinds: tuple[str, ...] = (),
+        target_profiles: TargetProfileService | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
         self._agents = agents
         self._metrics = metrics or CoreMetrics()
-        self._context_compiler = context_compiler or ContextCompiler(artifacts)
+        self._context_compiler = context_compiler or ContextCompiler(artifacts, action_kinds=action_kinds)
         self._shadow_mode = shadow_mode
         self._completion = CompletionPolicy()
         self._recovery = NoWorkRecovery()
         self._policy = PolicyEngine()
+        self._findings = FindingService(uow_factory, clock)
+        self._target_profiles = target_profiles
 
     async def record_goal_proof(
         self,
@@ -154,6 +171,13 @@ class PlanningService:
         correlation_id: UUID,
     ) -> PlanningResult:
         input_signals = signals or PlanningSignals()
+        if self._target_profiles is not None:
+            await self._target_profiles.refresh(
+                workspace_id,
+                engagement_id,
+                actor=actor,
+                correlation_id=correlation_id,
+            )
         snapshot = await self._load_snapshot(workspace_id, engagement_id, budget_id, input_signals)
         decision = self._evaluate(
             snapshot.engagement,
@@ -166,8 +190,10 @@ class PlanningService:
         if snapshot.engagement.state != EngagementState.RUNNING:
             return self._inactive_result(snapshot)
         if decision.status == CompletionStatus.COMPLETED:
+            self._metrics.planning_skipped("completed")
             return self._early_result(snapshot, decision)
         if not snapshot.signals.force and not snapshot.state.should_plan(snapshot.compiled.state_hash):
+            self._metrics.planning_skipped("unchanged_state")
             return self._early_result(snapshot, decision)
         if decision.status in {
             CompletionStatus.BLOCKED,
@@ -183,6 +209,7 @@ class PlanningService:
             proposal.failure is None
             and not proposal.hypotheses
             and not proposal.intents
+            and not proposal.findings
             and not proposal.completion_requested
         ):
             proposal = proposal.model_copy(update={"failure": PlannerFailureKind.EMPTY})
@@ -328,6 +355,20 @@ class PlanningService:
             now,
         )
         duplicates += intent_duplicates
+        candidate_finding_ids = []
+        for candidate in proposal.findings:
+            finding, created = await self._findings.submit_in_transaction(
+                uow,
+                engagement.workspace_id,
+                candidate.finding,
+                candidate.evidence,
+                actor=actor,
+                correlation_id=correlation_id,
+            )
+            if created:
+                candidate_finding_ids.append(finding.id)
+            else:
+                duplicates += 1
         decision = self._evaluate(
             engagement,
             {proof.goal_id: proof.evidence_ids for proof in state.goal_proofs},
@@ -349,7 +390,7 @@ class PlanningService:
                 decision.blockers,
             )
             recovery = RecoveryDecision(RecoveryAction.REQUEST_CAPABILITY, "Planner provider requires recovery")
-        elif not accepted and decision.status == CompletionStatus.IN_PROGRESS:
+        elif not accepted and not proposal.findings and decision.status == CompletionStatus.IN_PROGRESS:
             recovery = self._recover(snapshot.coverage, snapshot.signals, state.no_progress_rounds)
             if recovery.action in {RecoveryAction.ASK_OPERATOR, RecoveryAction.REQUEST_CAPABILITY}:
                 decision = CompletionDecision(
@@ -387,6 +428,7 @@ class PlanningService:
                 correlation_id=correlation_id,
                 payload={
                     "accepted_intents": len(accepted),
+                    "candidate_findings": len(candidate_finding_ids),
                     "duplicates": duplicates,
                     "completion": decision.status.value,
                     "model_id": proposal.model_id,
@@ -407,10 +449,12 @@ class PlanningService:
             planner_called=True,
             accepted_intent_ids=tuple(intent.id for intent in accepted),
             duplicate_count=duplicates,
+            candidate_finding_ids=tuple(candidate_finding_ids),
             state_hash=compiled.state_hash,
             telemetry=proposal.telemetry,
             proposal_hypotheses=len(proposal.hypotheses),
             proposal_intents=len(proposal.intents),
+            proposal_findings=len(proposal.findings),
             optimization=compiled.optimization,
             planner_failure=proposal.failure,
         )
@@ -499,6 +543,7 @@ class PlanningService:
                 payload={
                     "proposal_hypotheses": len(proposal.hypotheses),
                     "proposal_intents": len(proposal.intents),
+                    "proposal_findings": len(proposal.findings),
                     "duplicates": duplicates,
                     "completion": decision.status.value,
                     "model_id": proposal.model_id,
@@ -529,6 +574,7 @@ class PlanningService:
             telemetry=telemetry,
             proposal_hypotheses=len(proposal.hypotheses),
             proposal_intents=len(proposal.intents),
+            proposal_findings=len(proposal.findings),
             optimization=compiled.optimization,
             planner_failure=proposal.failure,
         )

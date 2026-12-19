@@ -12,7 +12,8 @@ from dnoscanner.contracts.events import EventEnvelope
 from dnoscanner.domain.engagement import Engagement
 from dnoscanner.domain.evidence import Evidence
 from dnoscanner.domain.finding import Finding
-from dnoscanner.domain.ids import EngagementId, EvidenceId, FindingId, VerificationId, WorkspaceId
+from dnoscanner.domain.ids import EngagementId, EvidenceId, FindingId, GoalId, VerificationId, WorkspaceId
+from dnoscanner.domain.planning import PlanningState
 from dnoscanner.domain.verification import RunState, ValidationReport, VerificationProfile, VerificationRun
 from dnoscanner.ports.clock import Clock
 from dnoscanner.ports.verifiers import Verdict, VerificationContext, VerifierProposal, VerifierRuntime
@@ -44,7 +45,7 @@ class VerificationService:
         self,
         workspace_id: WorkspaceId,
         finding_id: FindingId,
-        target_build: str,
+        target_build: str | None = None,
         *,
         actor: str,
         correlation_id: UUID,
@@ -52,6 +53,7 @@ class VerificationService:
         now = self._clock.now()
         async with self._uow_factory() as uow:
             finding = await self._finding(uow, workspace_id, finding_id)
+            target_build = target_build or await self._target_build(uow, workspace_id, finding)
             finding = finding.start_validation(now)
             run = VerificationRun.start(finding.engagement_id, finding.id, target_build, created_at=now)
             await uow.findings.save(workspace_id, finding, finding.version - 1)
@@ -107,6 +109,9 @@ class VerificationService:
             finding = await self._finding(uow, workspace_id, run.finding_id)
             engagement = await self._engagement(uow, workspace_id, finding.engagement_id)
             evidence = await self._evidence(uow, workspace_id, finding)
+            all_evidence = await uow.evidence.list(workspace_id, finding.engagement_id)
+            redactions = {item.redaction_of: item for item in all_evidence if item.redaction_of is not None}
+            verifier_evidence = tuple(redactions.get(item.id, item) for item in evidence.values() if item is not None)
 
         report = await self._validator.validate(
             finding,
@@ -122,7 +127,7 @@ class VerificationService:
                     finding_id=finding.id,
                     vulnerability_class=finding.vulnerability_class,
                     asset_ids=finding.asset_ids,
-                    evidence=tuple(item for item in evidence.values() if item is not None),
+                    evidence=verifier_evidence,
                     profile=profile,
                 )
             )
@@ -150,7 +155,35 @@ class VerificationService:
             current_run = current_run.complete(run_state, notes, now)
             await uow.findings.save(workspace_id, current_finding, finding.version)
             await uow.verification_runs.save(workspace_id, current_run, expected_run_version)
-            await self._event(uow, workspace_id, current_run, "verification.completed", actor, correlation_id)
+            proven_goal_ids: tuple[GoalId, ...] = ()
+            if proposal.verdict == Verdict.CONFIRMED and current_finding.goal_ids:
+                known_goals = {goal.id for goal in engagement.goals}
+                if not set(current_finding.goal_ids).issubset(known_goals):
+                    raise ValueError("Finding references an unknown engagement goal")
+                states = await uow.planning.list(workspace_id, finding.engagement_id)
+                if len(states) > 1:
+                    raise ValueError("Engagement must have only one planning state")
+                planning = states[0] if states else PlanningState.create(finding.engagement_id, created_at=now)
+                for goal_id in current_finding.goal_ids:
+                    planning = planning.record_goal_proof(
+                        goal_id,
+                        tuple(item.evidence_id for item in current_finding.evidence),
+                        now,
+                    )
+                if states:
+                    await uow.planning.save(workspace_id, planning, states[0].version)
+                else:
+                    await uow.planning.add(workspace_id, planning)
+                proven_goal_ids = current_finding.goal_ids
+            await self._event(
+                uow,
+                workspace_id,
+                current_run,
+                "verification.completed",
+                actor,
+                correlation_id,
+                proven_goal_ids=proven_goal_ids,
+            )
             await uow.commit()
         return VerificationResult(
             finding=current_finding,
@@ -190,6 +223,13 @@ class VerificationService:
     ) -> dict[EvidenceId, Evidence | None]:
         return {use.evidence_id: await uow.evidence.get(workspace_id, use.evidence_id) for use in finding.evidence}
 
+    async def _target_build(self, uow: UnitOfWork, workspace_id: WorkspaceId, finding: Finding) -> str:
+        evidence = await self._evidence(uow, workspace_id, finding)
+        builds = {item.target_build for item in evidence.values() if item is not None}
+        if len(builds) != 1 or "unknown" in builds:
+            raise ValueError("Validation requires one known target build across finding evidence")
+        return builds.pop()
+
     async def _event(
         self,
         uow: UnitOfWork,
@@ -198,6 +238,7 @@ class VerificationService:
         event_type: str,
         actor: str,
         correlation_id: UUID,
+        proven_goal_ids: tuple[GoalId, ...] = (),
     ) -> None:
         await uow.events.append(
             workspace_id,
@@ -212,6 +253,10 @@ class VerificationService:
                 aggregate_version=run.version,
                 actor=actor,
                 correlation_id=correlation_id,
-                payload={"finding_id": str(run.finding_id), "state": run.state.value},
+                payload={
+                    "finding_id": str(run.finding_id),
+                    "state": run.state.value,
+                    "proven_goal_ids": [str(item) for item in proven_goal_ids],
+                },
             ),
         )

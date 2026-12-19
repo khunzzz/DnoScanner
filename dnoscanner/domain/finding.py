@@ -9,7 +9,7 @@ from pydantic.dataclasses import dataclass
 from .common import Fingerprint, require_text, require_utc, utc_now
 from .errors import InvalidTransition, InvariantViolation
 from .evidence import EvidenceRole
-from .ids import AssetId, EngagementId, EvidenceId, FindingId, new_id
+from .ids import AssetId, EngagementId, EvidenceId, FindingId, GoalId, new_id
 
 
 class FindingLifecycle(StrEnum):
@@ -75,6 +75,7 @@ class Finding:
     cvss_severity: str | None = None
     cvss_rationale: str = ""
     business_risk: str = "unknown"
+    goal_ids: tuple[GoalId, ...] = ()
 
     def __post_init__(self) -> None:
         for value, name in (
@@ -89,6 +90,8 @@ class Finding:
             raise InvariantViolation("Finding requires unique assets")
         if len({item.evidence_id for item in self.evidence}) != len(self.evidence):
             raise InvariantViolation("Finding evidence must be unique")
+        if len(set(self.goal_ids)) != len(self.goal_ids):
+            raise InvariantViolation("Finding goals must be unique")
         if self.version < 1:
             raise InvariantViolation("Finding version must be positive")
         require_utc(self.created_at, "finding creation time")
@@ -118,6 +121,7 @@ class Finding:
         *,
         demonstrated_impact: str = "",
         potential_impact: str = "",
+        goal_ids: tuple[GoalId, ...] = (),
         created_at: datetime | None = None,
     ) -> Finding:
         now = created_at or utc_now()
@@ -149,6 +153,7 @@ class Finding:
             1,
             now,
             now,
+            goal_ids=goal_ids,
         )
 
     def set_severity(

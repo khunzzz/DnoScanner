@@ -16,6 +16,8 @@ from .contracts.mailbox import MailboxKind
 from .domain.ids import EngagementId, WorkspaceId
 from .infrastructure.agents.analyst import PydanticAIAnalyst
 from .infrastructure.agents.factory import create_planner
+from .infrastructure.agents.verifier import PydanticAIVerifier
+from .infrastructure.artifacts.local import LocalArtifactStore
 from .infrastructure.browser.playwright import PlaywrightBrowserEngine
 from .infrastructure.caido.client import CaidoClient
 from .infrastructure.firecracker.provider import FirecrackerConfig
@@ -96,9 +98,11 @@ def _container(state: CliState, *, shadow: bool = False) -> CoreContainer:
                 raise ValueError("Unsupported browser mode")
     agents = None
     analyst = None
+    verifier = None
     if state.settings.agents.enabled:
         agents = create_planner(state.settings.agents, SystemClock(), shadow=shadow)
         analyst = PydanticAIAnalyst(state.settings.agents)
+        verifier = PydanticAIVerifier(state.settings.agents, LocalArtifactStore(state.settings.artifact_root))
     return postgres_web(
         dsn,
         state.settings.artifact_root,
@@ -119,6 +123,7 @@ def _container(state: CliState, *, shadow: bool = False) -> CoreContainer:
         email_domain=state.settings.mailbox.email_domain,
         agents=agents,
         analyst=analyst,
+        verifier=verifier,
         shadow_mode=shadow,
         caido_gateway=caido,
     )

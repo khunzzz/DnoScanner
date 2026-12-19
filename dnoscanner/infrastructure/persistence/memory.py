@@ -34,6 +34,8 @@ from dnoscanner.domain.policy import ApprovalRequest
 from dnoscanner.domain.publication import ExtensionPublication
 from dnoscanner.domain.session import Session
 from dnoscanner.domain.source import SourceSnapshot
+from dnoscanner.domain.target import TargetProfile
+from dnoscanner.domain.tools import ToolLock
 from dnoscanner.domain.traffic import TrafficAnnotation
 from dnoscanner.domain.verification import VerificationRun
 from dnoscanner.domain.worker import WorkerRegistration
@@ -331,6 +333,8 @@ class InMemoryUnitOfWork:
     web_imports: AggregateRepository[WebImportReceipt]
     graphs: GraphRepository
     publications: AggregateRepository[ExtensionPublication]
+    tool_locks: AggregateRepository[ToolLock]
+    target_profiles: AggregateRepository[TargetProfile]
     source_snapshots: AggregateRepository[SourceSnapshot]
     oob_interactions: AggregateRepository[OOBInteraction]
     workers: AggregateRepository[WorkerRegistration]
@@ -371,6 +375,8 @@ class InMemoryUnitOfWork:
         self.web_imports = InMemoryRepository[WebImportReceipt](state, "web_import", False)
         self.graphs = InMemoryGraphRepository(state)
         self.publications = InMemoryRepository[ExtensionPublication](state, "extension_publication", True)
+        self.tool_locks = InMemoryRepository[ToolLock](state, "tool_lock", False)
+        self.target_profiles = InMemoryRepository[TargetProfile](state, "target_profile", True)
         self.source_snapshots = InMemoryRepository[SourceSnapshot](state, "source_snapshot", True)
         self.oob_interactions = InMemoryRepository[OOBInteraction](state, "oob_interaction", True)
         self.workers = InMemoryRepository[WorkerRegistration](state, "worker", True)

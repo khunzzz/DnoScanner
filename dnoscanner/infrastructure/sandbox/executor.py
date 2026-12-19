@@ -12,6 +12,7 @@ from dnoscanner.domain.common import deterministic_id
 from dnoscanner.domain.evidence import EvidenceRole
 from dnoscanner.domain.execution import Action, Observation
 from dnoscanner.domain.ids import ArtifactId, EvidenceId, ObservationId
+from dnoscanner.infrastructure.tools.parsing import normalize_tool_output
 from dnoscanner.ports.clock import Clock
 from dnoscanner.ports.execution import ExecutionContext, ExecutorOutcome, ExecutorResult
 from dnoscanner.ports.sandbox import SandboxProvider
@@ -59,6 +60,7 @@ class SandboxExecutor:
             outcome = ExecutorOutcome.UNKNOWN if "reconciliation" in str(exc) else ExecutorOutcome.FAILED
             return ExecutorResult(outcome=outcome, reason=str(exc))
         evidence_ids = await self._capture(context, action, task, result)
+        normalized = normalize_tool_output(task.output_parser, (item.payload for item in result.outputs))
         observation = Observation(
             id=observation_id,
             engagement_id=action.engagement_id,
@@ -66,7 +68,10 @@ class SandboxExecutor:
             source=f"sandbox.{task.backend.value}",
             observed_at=self._clock.now(),
             evidence_ids=evidence_ids,
-            summary=f"Sandbox {task.backend.value} {result.status.value}; exit={result.exit_code}; artifacts={len(result.outputs)}",
+            summary=(
+                f"{task.tool_name or 'Sandbox'} {task.backend.value} {result.status.value}; "
+                f"exit={result.exit_code}; artifacts={len(result.outputs)}; normalized={len(normalized)}"
+            ),
         )
         async with self._uow_factory() as uow:
             await self._observations.record_in_transaction(
@@ -76,6 +81,23 @@ class SandboxExecutor:
                 actor="executor",
                 correlation_id=context.correlation_id,
             )
+            for index, summary in enumerate(normalized):
+                normalized_observation = Observation(
+                    id=ObservationId(deterministic_id("dnoscanner.tool.observation.v1", (str(observation.id), index))),
+                    engagement_id=action.engagement_id,
+                    action_id=action.id,
+                    source=f"tool.{task.tool_name or 'unknown'}",
+                    observed_at=observation.observed_at,
+                    evidence_ids=evidence_ids,
+                    summary=summary,
+                )
+                await self._observations.record_in_transaction(
+                    uow,
+                    context.workspace_id,
+                    normalized_observation,
+                    actor="executor",
+                    correlation_id=context.correlation_id,
+                )
             await uow.events.append(
                 context.workspace_id,
                 EventEnvelope.create(
@@ -97,6 +119,7 @@ class SandboxExecutor:
                         "duration_ms": result.duration_ms,
                         "output_truncated": result.output_truncated,
                         "output_count": len(result.outputs),
+                        "normalized_count": len(normalized),
                         "network_count": len(result.network_requests),
                         "network_denied": sum(not item.allowed for item in result.network_requests),
                         "task_hash": task.fingerprint.value,

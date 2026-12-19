@@ -22,6 +22,7 @@ from .providers import register as register_providers
 from .registration import register as register_registration
 from .sandbox import register as register_sandbox
 from .source import register as register_source
+from .tools import register as register_tools
 from .traffic import register as register_traffic
 from .web_traffic import register as register_web_traffic
 from .worker import register as register_worker
@@ -50,6 +51,7 @@ def register_commands(cli: click.Group) -> None:
     register_worker(cli)
     register_lifecycle(cli)
     register_extensions(cli)
+    register_tools(cli)
     register_oob(cli)
     register_manual(cli)
     register_backup(cli)

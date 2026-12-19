@@ -14,9 +14,10 @@ from uvicorn import Config, Server
 from dnoscanner.application.remote import RemoteControlService, RemoteWatchService, RemoteWorkerService
 from dnoscanner.cli_support import _container, _state, _temporal_client
 from dnoscanner.infrastructure.management_api import create_management_app
+from dnoscanner.infrastructure.postgres.outbox import PostgresOutboxRelay
 from dnoscanner.infrastructure.security.oidc import OIDCAuthenticator
 from dnoscanner.infrastructure.security.tls import MutualTLSConfig, create_server_context
-from dnoscanner.infrastructure.temporal.control import TemporalAutonomousControlGateway
+from dnoscanner.infrastructure.temporal.control import TemporalAutonomousControlGateway, TemporalEventPublisher
 
 
 def register(cli: click.Group) -> None:
@@ -32,13 +33,30 @@ def register(cli: click.Group) -> None:
 
         async def run() -> None:
             client = await _temporal_client(state)
-            async with Worker(
-                client,
-                task_queue=state.settings.temporal.task_queue,
-                workflows=list(core.workflows()),
-                activities=list(core.activity_handlers()),
-            ):
-                await asyncio.Event().wait()
+            relay = PostgresOutboxRelay(
+                state.settings.database.dsn.get_secret_value(),
+                TemporalEventPublisher(client),
+                pool=core.database_pool,
+            )
+
+            async def publish_events() -> None:
+                while True:
+                    await relay.run_once()
+                    await asyncio.sleep(0.2)
+
+            relay_task = asyncio.create_task(publish_events())
+            try:
+                async with Worker(
+                    client,
+                    task_queue=state.settings.temporal.task_queue,
+                    workflows=list(core.workflows()),
+                    activities=list(core.activity_handlers()),
+                ):
+                    await asyncio.Event().wait()
+            finally:
+                relay_task.cancel()
+                await asyncio.gather(relay_task, return_exceptions=True)
+                await core.close()
 
         with contextlib.suppress(KeyboardInterrupt):
             asyncio.run(run())

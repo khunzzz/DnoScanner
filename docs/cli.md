@@ -33,24 +33,25 @@ uv run dnoscanner browser capture --help
 |---|---|
 | Только локальные файлы | `evidence verify`, `eval compact`, `eval benchmark`, `eval profile`, `eval compare` |
 | PostgreSQL | workspace/engagement, import, queries, backup, outbox и остальные команды состояния |
-| PostgreSQL + Temporal + worker | `replay`, `run once/auto/pause/resume/abort`, `action`, `browser capture`, `sandbox run`, `register run`, `freehand run`, `intercept forward`, интерактивный `run watch` |
+| PostgreSQL + Temporal + worker | `replay`, `run once/auto/pause/resume/abort`, `finding validate/retest --wait`, `tool run --wait`, `action`, `browser capture`, `sandbox run`, `register run`, `freehand run`, `intercept forward`, интерактивный `run watch` |
 | Настроенный agent provider | `brief run`, `plan round` с реальным планированием, autonomous режим, `freehand run`, `model doctor --probe` |
 | Настроенный browser | `browser capture`, `register run` |
-| Настроенный sandbox | `sandbox run`, `freehand run`, sandboxed browser, `extension publish` |
+| Настроенный sandbox | `sandbox run`, `tool run`, `freehand run`, sandboxed browser, `extension publish`, `tool install` с sandbox checks |
 | Включённый Caido | `caido doctor`, `caido findings export` |
 
 ## Обзор всех групп
 
 | Группа | Назначение |
 |---|---|
-| `workspace`, `engagement` | Создание рабочего контекста и запуск engagement. |
+| `workspace`, `engagement` | Создание рабочего контекста, запуск engagement и полный отчёт. |
 | `budget`, `plan`, `run` | Лимиты, planning rounds и autonomous execution. |
 | `brief`, `threat-model`, `research` | Engagement Brief, threat model и очередь исследований. |
 | `har`, `storage-state`, `replay`, `traffic` | Импорт, сессии, повтор и просмотр трафика. |
 | `intercept`, `action` | Ручное изменение запросов и approval/deny. |
 | `web`, `browser`, `source` | JavaScript, browser evidence и анализ исходного кода. |
 | `sandbox`, `freehand` | Изолированные команды и shell-first agent. |
-| `finding`, `evidence` | CVSS, экспорт findings и офлайн-проверка ZIP. |
+| `tool`, `target-profile` | Workspace tool manifests, immutable lock, generic execution и профиль цели. |
+| `finding`, `evidence` | Submission, список, verification/retest, CVSS, экспорт и офлайн-проверка ZIP. |
 | `domain-pack`, `bpg` | DomainPack и Business Process Graph. |
 | `knowledge` | Источники знаний, документы, поиск и гипотезы. |
 | `model`, `caido` | Диагностика модели и Caido integration. |
@@ -90,6 +91,8 @@ uv run dnoscanner run pause
 uv run dnoscanner run resume
 uv run dnoscanner run abort
 ```
+
+Autonomous workflow просыпается по domain events через outbox/Temporal signal. Параметр `--interval` задаёт heartbeat fallback. Неизменный state hash и уже доказанные goals не создают LLM-вызовы. Finding candidates автоматически передаются в verification workflow.
 
 ## Трафик и сессии
 
@@ -145,7 +148,55 @@ Sandbox options: `--backend docker|gvisor|firecracker`, `--network none|scoped`,
 
 FreeHand дополнительно принимает `--backend docker|gvisor`, `--network none|scoped`, `--runtime`, `--max-command-timeout`.
 
+## Workspace tools и TargetProfile
+
+Минимальный executable manifest расширяет extension manifest полем `execution`:
+
+```json
+{
+  "api_version": 1,
+  "name": "nuclei",
+  "version": "1.0.0",
+  "capabilities": ["http.scan"],
+  "input_schema_json": "{\"type\":\"object\"}",
+  "output_schema_json": "{\"type\":\"object\"}",
+  "platforms": ["linux"],
+  "image_digest": "sha256:IMAGE_DIGEST_HEX",
+  "execution": {
+    "backend": "gvisor",
+    "command": ["nuclei", "-target", "{target}", "-jsonl", "-o", "{output}"],
+    "output_parser": "nuclei-jsonl",
+    "output_name": "result.jsonl",
+    "network": {"mode": "scoped", "max_requests": 100, "requests_per_second": 2}
+  }
+}
+```
+
+Поддерживаемые placeholders: `{target}`, `{output}`, `{input_dir}`, `{output_dir}` и `{input.FIELD}`. Подстановка происходит в argv без shell. Parser names: `none`, `nuclei-jsonl`, `nmap-xml`, `httpx-jsonl`, `ffuf-json`.
+
+```bash
+uv run dnoscanner tool install ./nuclei.json
+uv run dnoscanner tool list
+uv run dnoscanner tool run nuclei --version 1.0.0 \
+  --target https://target.example --input '{}' --budget BUDGET_ID --wait
+
+uv run dnoscanner target-profile show
+uv run dnoscanner target-profile refresh
+```
+
+`tool run` использует current lock или явный `--lock LOCK_ID`. Повторный вызов принимает `--idempotency-key`. Raw output сохраняется как evidence; parser output становится bounded observations. Nuclei records не становятся confirmed findings автоматически.
+
 ## Findings и evidence
+
+```bash
+uv run dnoscanner finding list
+uv run dnoscanner finding show FINDING_ID
+uv run dnoscanner finding submit ./finding.json
+uv run dnoscanner finding validate FINDING_ID [--target-build BUILD] [--wait]
+uv run dnoscanner finding retest FINDING_ID PARENT_RUN_ID --target-build BUILD [--wait]
+```
+
+Submission JSON принимает `asset_ids`, `goal_ids`, `root_cause`, `vulnerability_class`, `affected_component`, `title`, `summary`, `remediation`, `demonstrated_impact`, `potential_impact` и `evidence`. Каждый evidence item содержит `evidence_id` и `role`. Если `--target-build` не указан при первой validation, он выводится из evidence; все связанные evidence должны иметь один известный build.
 
 ```bash
 uv run dnoscanner finding severity FINDING_ID \
@@ -155,6 +206,9 @@ uv run dnoscanner finding export FINDING_ID \
   [--format json,md,html,zip] [--output DIRECTORY]
 
 uv run dnoscanner evidence verify ARCHIVE.zip
+
+uv run dnoscanner engagement report \
+  [--format json,md,html,zip,sarif,har] [--output DIRECTORY]
 ```
 
 ## Knowledge и Business Process Graph

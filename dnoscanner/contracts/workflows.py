@@ -117,6 +117,7 @@ class AutonomousRoundResult(BaseModel):
 
     status: CompletionStatus
     submissions: tuple[IntentWorkflowInput, ...] = ()
+    verifications: tuple[VerificationWorkflowInput, ...] = ()
     planner_called: bool
     state_hash: Fingerprint
     reason: str = ""
@@ -146,6 +147,8 @@ class AutonomousWorkflowStatus(BaseModel):
     rounds: int = 0
     completed_intents: int = 0
     failed_intents: int = 0
+    completed_verifications: int = 0
+    confirmed_findings: int = 0
     paused: bool = False
     aborted: bool = False
     state: CompletionStatus = CompletionStatus.IN_PROGRESS

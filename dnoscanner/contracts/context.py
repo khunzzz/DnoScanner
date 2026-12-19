@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -39,6 +40,23 @@ class ObservationView(ContextModel):
     evidence_ids: tuple[EvidenceId, ...]
     occurrences: int = Field(1, ge=1)
     source_observation_ids: tuple[ObservationId, ...] = ()
+
+
+class ActionCapability(ContextModel):
+    kind: str
+    description: str
+    input_schema: dict[str, Any]
+    binding: dict[str, str] = Field(default_factory=dict)
+    side_effecting: bool = False
+
+
+class RequestTemplateReference(ContextModel):
+    id: str
+    origin: str
+    method: str
+    path: str
+    source_role: str
+    side_effecting: bool
 
 
 class ArtifactSlice(ContextModel):

@@ -40,7 +40,7 @@ async def test_durable_independent_verification(
     tmp_path: Path,
 ) -> None:
     verifier = FakeVerifier()
-    service, engagement, finding = await setup(scope, now, asset_id, tmp_path, verifier)
+    service, engagement, finding, _ = await setup(scope, now, asset_id, tmp_path, verifier)
     run = await service.start_validation(
         engagement.workspace_id,
         finding.id,
