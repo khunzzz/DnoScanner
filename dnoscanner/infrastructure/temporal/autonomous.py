@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ChildWorkflowError
+from temporalio.exceptions import ApplicationError, ChildWorkflowError
 from temporalio.workflow import ParentClosePolicy
 
 from dnoscanner.application.autonomous import AutonomousService
@@ -120,11 +120,14 @@ class AutonomousWorkflow:
             submission: IntentWorkflowInput,
             handle: workflow.ChildWorkflowHandle[IntentWorkflow, IntentWorkflowResult],
         ) -> IntentCompletion:
+            child_id = f"intent-{submission.action.id}"
             try:
                 outcome = await handle
                 state = outcome.state
             except ChildWorkflowError:
                 state = ExecutionState.FAILED
+            finally:
+                self._children.pop(child_id, None)
             if state == ExecutionState.SUCCEEDED:
                 self._completed += 1
             else:
@@ -177,8 +180,14 @@ class AutonomousWorkflow:
         return "Autonomous workflow resumed"
 
     @workflow.update
-    def abort(self) -> str:
+    async def abort(self) -> str:
         self._aborted = True
+        for handle in tuple(self._children.values()):
+            try:
+                await handle.signal(IntentWorkflow.request_abort)
+            except ApplicationError as exc:
+                if exc.type != "ExternalWorkflowExecutionNotFound":
+                    raise
         return "Autonomous workflow abort accepted"
 
     @workflow.query

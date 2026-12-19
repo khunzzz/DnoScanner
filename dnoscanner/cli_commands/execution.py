@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 from uuid import UUID, uuid4
 
 import click
 
 from dnoscanner.cli_support import _container, _emit, _ids, _state, _temporal_client
+from dnoscanner.contracts.watch import WatchEvent
 from dnoscanner.contracts.workflows import AutonomousControl, AutonomousWorkflowInput, IntentCompletion
 from dnoscanner.domain.ids import BudgetId
 from dnoscanner.infrastructure.temporal.autonomous import AutonomousWorkflow
@@ -140,6 +143,136 @@ def register(cli: click.Group) -> None:
             await app.run_async()
 
         asyncio.run(execute())
+
+    @run.command("logs")
+    @click.option("--after", type=click.IntRange(0), default=0)
+    @click.option("--interval", type=click.FloatRange(0.1, 60), default=1.0)
+    @click.option("--once", is_flag=True, help="Print current events and exit")
+    @click.option("--all", "show_all", is_flag=True, help="Include per-artifact evidence events")
+    @click.pass_context
+    def run_logs(ctx: click.Context, after: int, interval: float, once: bool, show_all: bool) -> None:
+        state = _state(ctx)
+        workspace_id, engagement_id = _ids(state)
+        core = _container(state)
+
+        async def execute() -> None:
+            cursor = after
+            while True:
+                snapshot = await core.watch.poll(workspace_id, engagement_id, after=cursor, limit=100)
+                for event in snapshot.events:
+                    if event.event_type in {"evidence.captured", "observation.recorded"} and not show_all:
+                        continue
+                    click.echo(_format_watch_event(event))
+                cursor = snapshot.cursor
+                if once:
+                    return
+                await asyncio.sleep(interval)
+
+        with contextlib.suppress(KeyboardInterrupt):
+            asyncio.run(execute())
+
+
+def _format_watch_event(event: WatchEvent) -> str:
+    timestamp = event.occurred_at.strftime("%H:%M:%S")
+    details = event.details
+    if event.event_type.startswith("planning."):
+        lines = [f"{timestamp} PLAN {details.get('completion', 'started')}"]
+        if details.get("model_id"):
+            lines.append(f"  Model: {details['model_id']}")
+        proposed = (
+            f"hypotheses={details.get('proposal_hypotheses', 0)} "
+            f"actions={details.get('proposal_intents', 0)} findings={details.get('proposal_findings', 0)}"
+        )
+        lines.append(f"  Proposed: {proposed}")
+        lines.append(f"  Accepted: {details.get('accepted_intents', 0)}; duplicates={details.get('duplicates', 0)}")
+        if details.get("reason"):
+            lines.append(f"  Reason: {details['reason']}")
+        if details.get("planner_failure") or details.get("failure_reason"):
+            failure = details.get("failure_reason") or details["planner_failure"]
+            lines.append(f"  Failure: {failure}")
+        lines.append(
+            "  Tokens: "
+            f"input={details.get('input_tokens', 0)} output={details.get('output_tokens', 0)} "
+            f"cache={details.get('cache_read_tokens', 0)}; duration={details.get('duration_ms', 0)}ms"
+        )
+        return "\n".join(lines)
+    if event.event_type == "brief.started":
+        return f"{timestamp} ANALYSIS started"
+    if event.event_type == "brief.updated":
+        return (
+            f"{timestamp} ANALYSIS\n"
+            f"  Updated: {details.get('research_tasks', 0)} research tasks, "
+            f"{details.get('unknowns', 0)} unknowns\n"
+            "  Read: uv run dnoscanner brief show --plain"
+        )
+    if event.event_type == "intent.accepted":
+        action = details.get("action_kind") or details.get("capture") or details.get("tool") or "action"
+        lines = [f"{timestamp} ACTION {action}"]
+        if details.get("target"):
+            lines.append(f"  Target: {details['target']}")
+        for key in ("replay_mode", "tool_version", "sandbox", "registration"):
+            if details.get(key) is not None:
+                lines.append(f"  {key}: {details[key]}")
+        return "\n".join(lines)
+    if event.event_type == "browser.captured":
+        return (
+            f"{timestamp} DONE browser capture\n"
+            f"  HTTP {details.get('status_code', '-')}; requests={details.get('request_count', 0)}; "
+            f"console={details.get('console_count', 0)}; page_errors={details.get('page_error_count', 0)}\n"
+            f"  Discovered request templates: {details.get('templates', 0)}"
+        )
+    if event.event_type == "action.approval_requested":
+        action = details.get("action_kind", "action")
+        lines = [f"{timestamp} WAIT {action} approval required"]
+        if details.get("target"):
+            lines.append(f"  Target: {details['target']}")
+        lines.append("  Inspect: uv run dnoscanner run watch --once")
+        return "\n".join(lines)
+    if event.event_type == "action.approved":
+        return f"{timestamp} START {details.get('action_kind', 'action')} approved"
+    if event.event_type == "action.dispatched":
+        return f"{timestamp} START {details.get('action_kind', 'action')} dispatched"
+    if event.event_type in {"action.failed", "action.approval_expired", "action.unknown_outcome"}:
+        reason = details.get("reason")
+        suffix = f"\n  {reason}" if reason else ""
+        if event.event_type == "action.approval_expired":
+            return f"{timestamp} ERROR approval expired{suffix}"
+        if event.event_type == "action.unknown_outcome":
+            return f"{timestamp} ERROR unknown outcome; reconciliation required{suffix}"
+        return f"{timestamp} ERROR action failed{suffix}"
+    if event.event_type == "action.operator_denied":
+        return f"{timestamp} DONE action denied by operator"
+    if event.event_type == "action.cancelled":
+        reason = details.get("reason")
+        suffix = f"\n  {reason}" if reason else ""
+        return f"{timestamp} DONE action cancelled{suffix}"
+    if event.event_type == "action.operator_approved":
+        return f"{timestamp} START action approved by operator"
+    if event.event_type == "action.succeeded":
+        return f"{timestamp} DONE action succeeded"
+    if event.event_type == "intent.completed":
+        return f"{timestamp} DONE intent {details.get('state', 'completed')}"
+    if event.event_type == "target_profile.updated":
+        return (
+            f"{timestamp} PROFILE endpoints={details.get('endpoints', 0)} observations={details.get('observations', 0)}"
+        )
+    if event.event_type == "traffic.recorded":
+        return f"{timestamp} TRAFFIC {event.summary}"
+    if event.event_type == "verification.completed":
+        return f"{timestamp} VERIFICATION {details.get('state', 'completed')}"
+    if event.event_type.startswith("engagement."):
+        return f"{timestamp} ENGAGEMENT {details.get('state') or event.summary}"
+    values = []
+    for key, value in details.items():
+        if isinstance(value, list | dict):
+            rendered = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        elif value is None:
+            continue
+        else:
+            rendered = str(value)
+        values.append(f"{key}={rendered}")
+    suffix = f" | {' | '.join(values)}" if values else ""
+    return f"{timestamp} {event.event_type}{suffix}"
 
 
 async def _run_control(ctx: click.Context, operation: AutonomousControl) -> None:

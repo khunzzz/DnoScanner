@@ -36,7 +36,7 @@ def register(cli: click.Group) -> None:
                 "model": config.model,
                 "base_url": config.effective_base_url,
                 "allow_target_data": config.allow_target_data,
-                "api_key_configured": config.api_key is not None,
+                "api_key_configured": config.has_api_key,
             },
         )
 

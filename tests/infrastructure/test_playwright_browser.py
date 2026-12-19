@@ -22,6 +22,8 @@ class BrowserLabHandler(BaseHTTPRequestHandler):
         type(self).calls += 1
         body = f"""<!doctype html><html><head><title>Account</title></head>
         <body><div id="session"></div><img src="http://127.0.0.1:{type(self).outside_port}/pixel.png">
+        <a href="/account?from=nav">Account</a>
+        <form action="/login" method="post"><input name="email"><input name="password" type="password"></form>
         <script>document.getElementById("session").textContent=document.cookie; console.log(document.cookie);</script>
         </body></html>""".encode()
         self.send_response(200)
@@ -84,6 +86,9 @@ async def test_playwright_capture_is_scoped_and_collects_evidence() -> None:
         assert capture.trace is not None and capture.trace.startswith(b"PK")
         assert capture.target_build == "browser-build-1"
         assert capture.request_count == 1
+        assert capture.links == (f"{origin.key}/account?from=nav",)
+        assert capture.forms[0].action == f"{origin.key}/login"
+        assert capture.forms[0].fields == ("email", "password")
         assert BrowserLabHandler.calls == 1
     finally:
         server.shutdown()

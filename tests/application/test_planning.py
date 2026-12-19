@@ -12,7 +12,7 @@ from dnoscanner.domain.budget import BudgetAccount, Usage
 from dnoscanner.domain.coverage import CoverageRecord, ObservationBounds, WebCoverageCell
 from dnoscanner.domain.engagement import Engagement, Goal, Scope, Workspace
 from dnoscanner.domain.errors import InvariantViolation
-from dnoscanner.domain.execution import ActionSpec, Intent
+from dnoscanner.domain.execution import ActionSpec, Intent, IntentState
 from dnoscanner.domain.hypothesis import Hypothesis, NegativeResult
 from dnoscanner.domain.ids import AssetId, EngagementId, EvidenceId, WorkspaceId, new_id
 from dnoscanner.domain.planning import CompletionStatus, PlanningState, RecoveryAction
@@ -118,6 +118,60 @@ async def test_planning_dedups_and_skips_unchanged_state(scope: Scope, now: date
     unchanged = await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
     assert not unchanged.planner_called
     assert len(agent.contexts) == 1
+
+
+@pytest.mark.asyncio
+async def test_duplicate_hypothesis_intent_uses_canonical_id(
+    scope: Scope,
+    now: datetime,
+    asset_id: AssetId,
+) -> None:
+    engagement_id = EngagementId(new_id())
+    existing = make_hypothesis(engagement_id, asset_id, now)
+    duplicate = replace(existing, id=new_id())
+    intent = replace(make_intent(engagement_id, asset_id, now), hypothesis_id=duplicate.id)
+    agent = FakeAgent([PlannerProposal(hypotheses=(duplicate,), intents=(intent,))])
+    state, service, workspace, engagement, _ = await setup(scope, now, agent, engagement_id)
+    async with InMemoryUnitOfWork(state) as uow:
+        await uow.hypotheses.add(workspace.id, existing)
+        await uow.commit()
+
+    result = await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
+
+    assert len(result.accepted_intent_ids) == 1
+    async with InMemoryUnitOfWork(state) as uow:
+        persisted = await uow.intents.get(workspace.id, result.accepted_intent_ids[0])
+        await uow.commit()
+    assert persisted is not None and persisted.hypothesis_id == existing.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_state", [IntentState.COMPLETED, IntentState.FAILED, IntentState.CANCELLED])
+async def test_terminal_action_is_not_automatically_repeated(
+    scope: Scope,
+    now: datetime,
+    asset_id: AssetId,
+    terminal_state: IntentState,
+) -> None:
+    engagement_id = EngagementId(new_id())
+    attempted = replace(make_intent(engagement_id, asset_id, now), state=terminal_state)
+    agent = FakeAgent([PlannerProposal(intents=(make_intent(engagement_id, asset_id, now),))])
+    state, service, workspace, engagement, _ = await setup(scope, now, agent, engagement_id)
+    async with InMemoryUnitOfWork(state) as uow:
+        await uow.intents.add(workspace.id, attempted)
+        await uow.commit()
+
+    result = await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
+    repeated = await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
+
+    assert not result.accepted_intent_ids
+    assert result.duplicate_count == 1
+    assert not repeated.planner_called
+    assert len(agent.contexts) == 1
+    async with InMemoryUnitOfWork(state) as uow:
+        intents = await uow.intents.list(workspace.id, engagement.id)
+        await uow.commit()
+    assert len(intents) == 1
 
 
 @pytest.mark.asyncio

@@ -80,7 +80,7 @@ uv run dnoscanner run watch --once
 
 ```bash
 uv run dnoscanner brief run
-uv run dnoscanner brief show
+uv run dnoscanner brief show [--plain]
 uv run dnoscanner brief annotate 'Текст от оператора'
 uv run dnoscanner threat-model show
 uv run dnoscanner research queue
@@ -90,9 +90,12 @@ uv run dnoscanner run auto [--budget BUDGET_ID] [--interval 5] [--max-rounds 100
 uv run dnoscanner run pause
 uv run dnoscanner run resume
 uv run dnoscanner run abort
+uv run dnoscanner run logs [--once] [--after CURSOR] [--all]
 ```
 
-Autonomous workflow просыпается по domain events через outbox/Temporal signal. Параметр `--interval` задаёт heartbeat fallback. Неизменный state hash и уже доказанные goals не создают LLM-вызовы. Finding candidates автоматически передаются в verification workflow.
+`run logs` печатает обычный live stream без Textual: planning decisions, model tokens/cache, failures, intents, browser/execution/verification statuses. По умолчанию скрывает повторяющиеся per-artifact `evidence.captured`; `--all` включает их. `--once` выводит текущие события и завершается. `WAIT` обозначает обязательный approval; action ID для решения показывает `run watch --once`.
+
+Autonomous workflow просыпается по domain events через outbox/Temporal signal. Параметр `--interval` задаёт heartbeat fallback. Неизменный state hash и уже доказанные goals не создают LLM-вызовы. Завершённые и активные одинаковые actions не запускаются повторно. `run abort` немедленно уведомляет активные child workflows, включая ожидающие approval. Finding candidates автоматически передаются в verification workflow.
 
 ## Трафик и сессии
 
@@ -135,6 +138,8 @@ uv run dnoscanner source dataflows SNAPSHOT_ID [QUERY]
 ```
 
 Browser options: `--full-page/--no-full-page`, `--timeout`, `--max-requests`, `--evidence-role`, `--idempotency-key`.
+
+Capture извлекает ссылки и GET/POST-формы, проверяет каждый URL по scope и создаёт request templates с coverage cells для planner. Чувствительные query values сохраняются только как secret references. Тела POST-форм содержат имена полей с пустыми значениями и хранятся как evidence artifacts; шаблоны разных ролей разделены. В событии `browser.captured` поля `templates`, `links`, `forms` и `out_of_scope` показывают результат извлечения.
 
 ## Sandbox и FreeHand
 

@@ -73,6 +73,23 @@ class EngagementAnalystService:
             )
             if current is not None and current.source_state_hash == compiled.state_hash.value:
                 return BriefResult(brief=current, duplicate=True)
+            await uow.events.append(
+                workspace_id,
+                EventEnvelope.create(
+                    event_type="brief.started",
+                    schema_version=1,
+                    occurred_at=self._clock.now(),
+                    workspace_id=workspace_id,
+                    engagement_id=engagement_id,
+                    aggregate_type="brief",
+                    aggregate_id=current.id if current is not None else engagement_id,
+                    aggregate_version=current.version if current is not None else 1,
+                    actor=actor,
+                    correlation_id=correlation_id,
+                    payload={"state_hash": compiled.state_hash.value},
+                ),
+            )
+            await uow.commit()
             proposal = await self._runtime.analyze(compiled.context)
             self._validate(compiled.context, proposal)
             now = self._clock.now()
@@ -125,6 +142,11 @@ class EngagementAnalystService:
                         "abuse_cases": len(brief.abuse_cases),
                         "unknowns": len(brief.unknowns),
                         "research_tasks": len(brief.research_queue),
+                        "input_tokens": proposal.telemetry.input_tokens if proposal.telemetry else 0,
+                        "output_tokens": proposal.telemetry.output_tokens if proposal.telemetry else 0,
+                        "cache_read_tokens": proposal.telemetry.cache_read_tokens if proposal.telemetry else 0,
+                        "cache_write_tokens": proposal.telemetry.cache_write_tokens if proposal.telemetry else 0,
+                        "duration_ms": proposal.telemetry.duration_ms if proposal.telemetry else 0,
                     },
                 ),
             )

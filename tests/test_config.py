@@ -74,6 +74,27 @@ def test_provider_profiles(kind: str, expected: str) -> None:
     assert config.api_key_value == "private-key"
 
 
+def test_provider_reads_api_key_from_explicit_file(tmp_path: Path) -> None:
+    from dnoscanner.config import ProviderConfig
+
+    key_file = tmp_path / "provider.key"
+    key_file.write_text("test-key\n", encoding="utf-8")
+    config = ProviderConfig(
+        enabled=True,
+        kind="openrouter",
+        model="deepseek/deepseek-v4.1-flash",
+        api_key_file=key_file,
+        allow_target_data=True,
+    )
+
+    assert config.has_api_key
+    assert config.api_key_value == "test-key"
+    assert "test-key" not in str(config)
+
+    with pytest.raises(ValueError, match="only one"):
+        ProviderConfig(api_key="key", api_key_file=key_file)
+
+
 def test_remote_provider_requires_explicit_data_consent() -> None:
     from dnoscanner.config import ProviderConfig
 

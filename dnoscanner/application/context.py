@@ -29,7 +29,7 @@ from dnoscanner.domain.evidence import Evidence
 from dnoscanner.domain.execution import Intent, Observation
 from dnoscanner.domain.graphs import DomainGraph
 from dnoscanner.domain.hypothesis import Hypothesis, NegativeResult
-from dnoscanner.domain.ids import EvidenceId, TargetProfileId
+from dnoscanner.domain.ids import AssetId, EvidenceId, TargetProfileId
 from dnoscanner.domain.planning import PlanningState
 from dnoscanner.domain.target import TargetProfile
 from dnoscanner.ports.agents import PlanningContext
@@ -157,12 +157,20 @@ class ContextCompiler:
             ),
         )
         slices = await self._slices(uow, evidence_by_id, redactions, references)
-        assets = tuple(
-            AssetReference(id=str(node.asset_id), origin=json.loads(dict(node.attributes)["origin"]))
+        assets_by_origin = {
+            json.loads(dict(node.attributes)["origin"]): AssetReference(
+                id=str(node.asset_id),
+                origin=json.loads(dict(node.attributes)["origin"]),
+            )
             for graph in graphs
             for node in graph.nodes
             if node.kind == "asset" and node.asset_id is not None and "origin" in dict(node.attributes)
-        )
+        }
+        for origin in engagement.scope.origins:
+            if origin.key not in assets_by_origin:
+                asset_id = AssetId(deterministic_id("dnoscanner.asset.v1", (str(engagement.id), origin.key)))
+                assets_by_origin[origin.key] = AssetReference(id=str(asset_id), origin=origin.key)
+        assets = tuple(assets_by_origin.values())
         constraints = tuple(f"{goal.statement}: {goal.success_criteria}" for goal in engagement.goals)
         baseline_sections = self._sections(
             engagement,

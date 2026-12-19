@@ -103,4 +103,5 @@ class LLMCallTelemetry(ContextModel):
     cost_minor: int = Field(0, ge=0)
     duration_ms: int = Field(0, ge=0)
     validated_outcome: str
+    failure_reason: str | None = None
     shadow: bool = False

@@ -6,7 +6,7 @@ from typing import Any, TypeVar, cast
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ActivityError
+from temporalio.exceptions import ActivityError, ApplicationError
 
 from dnoscanner.application.actions import DispatchDecision, PreparedAction
 from dnoscanner.contracts.sandbox import TaskSpec
@@ -41,6 +41,7 @@ class IntentWorkflow:
         self._input_value = input
         workflow.patched("dnoscanner.intent.v1")
         workflow.patched("dnoscanner.intent.v2")
+        workflow.patched("dnoscanner.intent.v3")
         self._prepared = await self._activity("prepare_action", input, result_type=PreparedAction)
         if self._prepared.approval is not None:
             try:
@@ -55,23 +56,33 @@ class IntentWorkflow:
                     args=[input, self._prepared],
                     result_type=ExecutionRecord,
                 )
-                return self._finish(execution.id, ExecutionState.FAILED, "Approval expired")
+                return await self._finish(execution.id, ExecutionState.FAILED, "Approval expired")
 
         if self._aborted:
             return await self._cancel(input, "Aborted by operator")
         if self._approval_decision == "denied":
             execution = self._require_denied_execution()
-            return self._finish(execution.id, ExecutionState.FAILED, "Operator denied the action")
+            return await self._finish(execution.id, ExecutionState.FAILED, "Operator denied the action")
 
         await workflow.wait_condition(lambda: not self._paused or self._aborted)
         if self._aborted:
             return await self._cancel(input, "Aborted by operator")
 
-        self._dispatch = await self._activity(
-            "dispatch_action",
-            args=[input, self._prepared],
-            result_type=DispatchDecision,
-        )
+        try:
+            self._dispatch = await self._activity(
+                "dispatch_action",
+                args=[input, self._prepared],
+                result_type=DispatchDecision,
+            )
+        except ActivityError as exc:
+            if not isinstance(exc.cause, ApplicationError) or exc.cause.type not in {"BudgetExceeded", "PolicyDenied"}:
+                raise
+            execution = await self._activity(
+                "cancel_action",
+                args=[input, self._prepared, exc.cause.message],
+                result_type=ExecutionRecord,
+            )
+            return await self._finish(execution.id, ExecutionState.CANCELLED, execution.close_reason)
         try:
             result = await self._activity(
                 "execute_action",
@@ -91,7 +102,7 @@ class IntentWorkflow:
             args=[input, self._dispatch, result],
             result_type=ExecutionRecord,
         )
-        return self._finish(execution.id, execution.state, execution.close_reason)
+        return await self._finish(execution.id, execution.state, execution.close_reason)
 
     @workflow.update
     async def approve(self, actor: str) -> CommandReceipt:
@@ -193,9 +204,12 @@ class IntentWorkflow:
             args=[input, prepared, reason],
             result_type=ExecutionRecord,
         )
-        return self._finish(execution.id, ExecutionState.CANCELLED, reason)
+        return await self._finish(execution.id, ExecutionState.CANCELLED, reason)
 
-    def _finish(self, execution_id: ExecutionId, state: ExecutionState, reason: str | None) -> IntentWorkflowResult:
+    async def _finish(
+        self, execution_id: ExecutionId, state: ExecutionState, reason: str | None
+    ) -> IntentWorkflowResult:
+        await self._activity("complete_intent", args=[self._input, state], result_type=bool)
         self._final = IntentWorkflowResult(execution_id=execution_id, state=state, reason=reason)
         return self._final
 

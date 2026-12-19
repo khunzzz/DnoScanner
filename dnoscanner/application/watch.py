@@ -18,6 +18,60 @@ from dnoscanner.domain.ids import EngagementId, WorkspaceId
 from dnoscanner.domain.ledger import ExecutionState
 from dnoscanner.ports.repositories import EventRecord
 
+WATCH_DETAIL_FIELDS = {
+    "abuse_cases",
+    "accepted_intents",
+    "action_id",
+    "action_kind",
+    "target",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "candidate_findings",
+    "capabilities",
+    "capture",
+    "completion",
+    "console_count",
+    "duplicates",
+    "duration_ms",
+    "endpoints",
+    "evidence_count",
+    "exit_code",
+    "failure_reason",
+    "finding_id",
+    "input_tokens",
+    "intent_count",
+    "links",
+    "forms",
+    "model_id",
+    "network_count",
+    "network_denied",
+    "normalized_count",
+    "observations",
+    "output_count",
+    "output_tokens",
+    "out_of_scope",
+    "page_error_count",
+    "planner_failure",
+    "proposal_findings",
+    "proposal_hypotheses",
+    "proposal_intents",
+    "proven_goal_ids",
+    "reason",
+    "registration",
+    "replay_mode",
+    "request_count",
+    "research_tasks",
+    "sandbox",
+    "state",
+    "status",
+    "status_code",
+    "tool",
+    "tool_version",
+    "templates",
+    "trace",
+    "unknowns",
+}
+
 
 class WatchService:
     def __init__(self, uow_factory: Callable[[], UnitOfWork]) -> None:
@@ -85,6 +139,7 @@ class WatchService:
             occurred_at=event.occurred_at,
             actor=event.actor,
             summary=WatchService._summary(event),
+            details={key: event.payload[key] for key in sorted(WATCH_DETAIL_FIELDS) if key in event.payload},
         )
 
     @staticmethod
@@ -111,6 +166,11 @@ class WatchService:
         if event.event_type == "traffic.recorded":
             status = payload.get("status_code") or "-"
             return f"{payload.get('method', '?')} {payload.get('path', '/')} {status} role={payload.get('role', '?')}"
+        if event.event_type == "brief.updated":
+            return (
+                f"Analysis updated: research={payload.get('research_tasks', 0)} "
+                f"unknowns={payload.get('unknowns', 0)}; use brief show --plain"
+            )
         if event.event_type.startswith("engagement."):
             return str(payload.get("state") or payload.get("name") or event.aggregate_id)
         if event.event_type.startswith("planning."):

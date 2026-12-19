@@ -21,6 +21,7 @@ class WatchEvent(WatchModel):
     occurred_at: datetime
     actor: str
     summary: str
+    details: dict[str, object] = Field(default_factory=dict)
 
 
 class TrafficView(WatchModel):

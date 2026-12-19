@@ -93,7 +93,12 @@ class RegistrationService:
                     aggregate_version=intent.version,
                     actor=actor,
                     correlation_id=correlation_id,
-                    payload={"action_hash": spec.fingerprint.value, "registration": True},
+                    payload={
+                        "action_hash": spec.fingerprint.value,
+                        "action_kind": spec.kind,
+                        "target": spec.target,
+                        "registration": True,
+                    },
                 ),
             )
             await uow.commit()

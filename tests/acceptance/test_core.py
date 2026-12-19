@@ -339,9 +339,7 @@ async def test_core_acceptance(
             current_intent = await uow.intents.get(workspace.id, accepted_intent.id)
             current_planning = await uow.planning.get(workspace.id, planning[0].id)
             assert current_intent is not None and current_planning is not None
-            current_intent = current_intent.lease("acceptance-worker", now.replace(year=now.year + 1), now)
-            current_intent = current_intent.dispatch("acceptance-worker", now).complete("acceptance-worker", now)
-            await uow.intents.save(workspace.id, current_intent, accepted_intent.version)
+            assert current_intent.state.value == "completed"
             await uow.planning.save(
                 workspace.id,
                 current_planning.record_goal_proof(engagement.goals[0].id, (evidence[EvidenceRole.PROOF].id,), now),

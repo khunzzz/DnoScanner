@@ -82,6 +82,7 @@ Domain не импортирует application или infrastructure. Applicatio
 | Autonomous Service | Event-driven rounds, verification dispatch и completion | `application/autonomous.py` |
 | Observation Service | Observations, graph и coverage updates | `application/observations.py` |
 | Replay Service | Request templates и активные replay submissions | `application/replay.py` |
+| Browser Surface | Scoped templates и coverage из browser links/forms | `application/browser_surface.py` |
 | Session Broker | Сессии, storage state и secret references | `application/sessions.py` |
 | Verification Service | Независимая проверка finding candidates | `application/verification.py` |
 | Finding Validator | Детерминированная проверка evidence | `application/validator.py` |
@@ -114,6 +115,8 @@ Operator или Planner
 - expired или revoked scope запрещает выполнение;
 - timeout оператора не означает allow;
 - retry использует стабильный idempotency key;
+- autonomous planner не перезапускает одинаковые action fingerprint и assets после terminal state;
+- abort autonomous workflow уведомляет активные child workflows и отменяет ожидающие approvals;
 - side effect с неизвестным исходом получает `unknown_outcome`, после чего требуется reconciliation;
 - DNS/IP revalidation выполняется на execution boundary;
 - resolved target и фактический connected endpoint сохраняются в provenance;

@@ -10,6 +10,7 @@ from uuid import UUID
 import click
 from pydantic import BaseModel, TypeAdapter
 from temporalio.client import Client
+from temporalio.contrib.pydantic import pydantic_data_converter
 
 from .composition import CoreContainer, postgres_web
 from .contracts.mailbox import MailboxKind
@@ -178,4 +179,8 @@ def _emit(ctx: click.Context, value: object, *, summary: str | None = None) -> N
 
 
 async def _temporal_client(state: CliState) -> Client:
-    return await Client.connect(state.settings.temporal.address, namespace=state.settings.temporal.namespace)
+    return await Client.connect(
+        state.settings.temporal.address,
+        namespace=state.settings.temporal.namespace,
+        data_converter=pydantic_data_converter,
+    )

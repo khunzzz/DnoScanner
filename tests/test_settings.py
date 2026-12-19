@@ -30,6 +30,22 @@ def test_settings_read_nested_environment_and_mask_secrets(
     assert settings.artifact_root == tmp_path
 
 
+def test_settings_parse_api_key_file_from_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("DNOSCANNER_AGENTS__ENABLED", "true")
+    monkeypatch.setenv("DNOSCANNER_AGENTS__KIND", "openrouter")
+    monkeypatch.setenv("DNOSCANNER_AGENTS__MODEL", "deepseek/deepseek-v4.1-flash")
+    monkeypatch.setenv("DNOSCANNER_AGENTS__API_KEY_FILE", str(tmp_path / "provider.key"))
+    monkeypatch.setenv("DNOSCANNER_AGENTS__ALLOW_TARGET_DATA", "true")
+
+    settings = CoreSettings()
+
+    assert settings.agents.api_key_file == tmp_path / "provider.key"
+    assert settings.agents.has_api_key
+
+
 def test_settings_reject_unknown_explicit_keys() -> None:
     with pytest.raises(ValidationError, match="unexpected"):
         CoreSettings(**{"unexpected": "value"})

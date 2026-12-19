@@ -182,6 +182,7 @@ class CoreContainer:
             activities.dispatch_action,
             activities.execute_action,
             activities.complete_action,
+            activities.complete_intent,
             self.verification_activities.complete_verification,
             self.autonomous_activities.round,
             self.autonomous_activities.complete,

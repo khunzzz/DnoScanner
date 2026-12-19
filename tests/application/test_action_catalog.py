@@ -75,6 +75,7 @@ async def test_context_contains_actions_and_real_template_references(scope: Scop
     assert {item.kind for item in compiled.context.actions} >= {"http.request", "protocol.http2"}
     assert [item.id for item in compiled.context.request_templates] == [str(template.id)]
     assert template.side_effecting is False
+    assert [item.origin for item in compiled.context.assets] == [scope.origins[0].key]
     assert str(template.id) in compiled.context.render_prompt()
 
 

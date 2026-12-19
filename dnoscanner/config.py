@@ -201,6 +201,11 @@ class ProviderConfig(ConfigModel):
     def parse_kind(cls, value: object) -> object:
         return ProviderKind(value) if isinstance(value, str) else value
 
+    @field_validator("api_key_file", mode="before")
+    @classmethod
+    def parse_api_key_file(cls, value: object) -> object:
+        return Path(value) if isinstance(value, str) else value
+
     @field_validator("enabled", "allow_target_data", mode="before")
     @classmethod
     def parse_boolean(cls, value: object) -> object:
@@ -215,6 +220,7 @@ class ProviderConfig(ConfigModel):
     kind: ProviderKind = ProviderKind.LOCAL
     model: str = ""
     api_key: SecretStr | None = None
+    api_key_file: Path | None = None
     base_url: str | None = None
     allow_target_data: bool = False
 
@@ -222,8 +228,10 @@ class ProviderConfig(ConfigModel):
     def validate_provider(self) -> ProviderConfig:
         if self.enabled and not self.model.strip():
             raise ValueError("agents.model is required when provider is enabled")
-        if self.enabled and self.kind != ProviderKind.LOCAL and self.api_key is None:
-            raise ValueError("agents.api_key is required for remote providers")
+        if self.api_key is not None and self.api_key_file is not None:
+            raise ValueError("Use only one of agents.api_key and agents.api_key_file")
+        if self.enabled and self.kind != ProviderKind.LOCAL and not self.has_api_key:
+            raise ValueError("agents.api_key or agents.api_key_file is required for remote providers")
         if self.enabled and self.kind != ProviderKind.LOCAL and not self.allow_target_data:
             raise ValueError("Remote providers require explicit allow_target_data=true")
         if self.base_url is not None:
@@ -252,5 +260,16 @@ class ProviderConfig(ConfigModel):
         return (self.base_url or _PROVIDER_URLS[self.kind]).rstrip("/")
 
     @property
+    def has_api_key(self) -> bool:
+        return self.api_key is not None or self.api_key_file is not None
+
+    @property
     def api_key_value(self) -> str | None:
-        return self.api_key.get_secret_value() if self.api_key is not None else None
+        if self.api_key is not None:
+            return self.api_key.get_secret_value()
+        if self.api_key_file is not None:
+            value = self.api_key_file.expanduser().read_text(encoding="utf-8").strip()
+            if not value:
+                raise ValueError("agents.api_key_file is empty")
+            return value
+        return None

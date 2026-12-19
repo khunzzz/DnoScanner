@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from uuid import UUID
 
@@ -28,6 +28,7 @@ from dnoscanner.domain.ids import (
     EvidenceId,
     FindingId,
     GoalId,
+    HypothesisId,
     IntentId,
     PlanningId,
     WorkspaceId,
@@ -204,6 +205,7 @@ class PlanningService:
             recovery = self._recover(snapshot.coverage, snapshot.signals, snapshot.state.no_progress_rounds)
             return self._early_result(snapshot, decision, recovery)
 
+        await self._planning_started(snapshot, actor, correlation_id)
         proposal = await self._agents.plan(snapshot.compiled.context)
         if (
             proposal.failure is None
@@ -235,6 +237,31 @@ class PlanningService:
             result = await self._apply_proposal(uow, current, proposal, actor, correlation_id)
         self._record_metrics(current.compiled, result)
         return result
+
+    async def _planning_started(
+        self,
+        snapshot: _RoundSnapshot,
+        actor: str,
+        correlation_id: UUID,
+    ) -> None:
+        async with self._uow_factory() as uow:
+            await uow.events.append(
+                snapshot.engagement.workspace_id,
+                EventEnvelope.create(
+                    event_type="planning.started",
+                    schema_version=1,
+                    occurred_at=self._clock.now(),
+                    workspace_id=snapshot.engagement.workspace_id,
+                    engagement_id=snapshot.engagement.id,
+                    aggregate_type="planning",
+                    aggregate_id=snapshot.state.id,
+                    aggregate_version=snapshot.state.version,
+                    actor=actor,
+                    correlation_id=correlation_id,
+                    payload={"completion": "started", "state_hash": snapshot.compiled.state_hash.value},
+                ),
+            )
+            await uow.commit()
 
     async def _load_snapshot(
         self,
@@ -344,13 +371,23 @@ class PlanningService:
         for hypothesis in new_hypotheses:
             await uow.hypotheses.add(snapshot.engagement.workspace_id, hypothesis)
         known_hypotheses = (*snapshot.hypotheses, *new_hypotheses)
+        aliases = self._hypothesis_aliases(snapshot.hypotheses, new_hypotheses, proposal.hypotheses)
+        proposed_intents = tuple(
+            replace(
+                intent,
+                hypothesis_id=aliases.get(intent.hypothesis_id, intent.hypothesis_id)
+                if intent.hypothesis_id is not None
+                else None,
+            )
+            for intent in proposal.intents
+        )
         accepted, intent_duplicates = await self._accept_intents(
             uow,
             engagement.workspace_id,
             engagement,
             known_hypotheses,
             snapshot.intents,
-            proposal.intents,
+            proposed_intents,
             snapshot.budget,
             now,
         )
@@ -429,13 +466,21 @@ class PlanningService:
                 payload={
                     "accepted_intents": len(accepted),
                     "candidate_findings": len(candidate_finding_ids),
+                    "proposal_hypotheses": len(proposal.hypotheses),
+                    "proposal_intents": len(proposal.intents),
+                    "proposal_findings": len(proposal.findings),
                     "duplicates": duplicates,
                     "completion": decision.status.value,
+                    "reason": decision.reason,
                     "model_id": proposal.model_id,
                     "planner_failure": proposal.failure.value if proposal.failure is not None else None,
                     "context_hash": compiled.context.context_hash.value if compiled.context.context_hash else None,
                     "input_tokens": proposal.telemetry.input_tokens if proposal.telemetry else 0,
                     "output_tokens": proposal.telemetry.output_tokens if proposal.telemetry else 0,
+                    "cache_read_tokens": proposal.telemetry.cache_read_tokens if proposal.telemetry else 0,
+                    "cache_write_tokens": proposal.telemetry.cache_write_tokens if proposal.telemetry else 0,
+                    "duration_ms": proposal.telemetry.duration_ms if proposal.telemetry else 0,
+                    "failure_reason": proposal.telemetry.failure_reason if proposal.telemetry else None,
                     "context_tokens": compiled.context.token_estimate,
                     "context_token_savings": compiled.optimization.token_savings,
                     "compaction_duration_us": compiled.optimization.duration_us,
@@ -485,8 +530,18 @@ class PlanningService:
         existing_hypotheses = await uow.hypotheses.list(workspace_id, engagement.id)
         new_hypotheses, duplicates = self._new_hypotheses(engagement.id, existing_hypotheses, proposal.hypotheses)
         hypothesis_ids = {hypothesis.id for hypothesis in (*existing_hypotheses, *new_hypotheses)}
+        aliases = self._hypothesis_aliases(existing_hypotheses, new_hypotheses, proposal.hypotheses)
+        proposed_intents = tuple(
+            replace(
+                intent,
+                hypothesis_id=aliases.get(intent.hypothesis_id, intent.hypothesis_id)
+                if intent.hypothesis_id is not None
+                else None,
+            )
+            for intent in proposal.intents
+        )
         existing_intents = await uow.intents.list(workspace_id, engagement.id)
-        for intent in proposal.intents:
+        for intent in proposed_intents:
             if intent.engagement_id != engagement.id:
                 raise InvariantViolation("Planner proposed an intent for another engagement")
             if intent.hypothesis_id is not None and intent.hypothesis_id not in hypothesis_ids:
@@ -546,8 +601,13 @@ class PlanningService:
                     "proposal_findings": len(proposal.findings),
                     "duplicates": duplicates,
                     "completion": decision.status.value,
+                    "reason": decision.reason,
                     "model_id": proposal.model_id,
                     "planner_failure": proposal.failure.value if proposal.failure is not None else None,
+                    "failure_reason": telemetry.failure_reason,
+                    "cache_read_tokens": telemetry.cache_read_tokens,
+                    "cache_write_tokens": telemetry.cache_write_tokens,
+                    "duration_ms": telemetry.duration_ms,
                     "state_hash": state_hash.value,
                     "context_hash": telemetry.context_hash.value,
                     "input_tokens": telemetry.input_tokens,
@@ -626,6 +686,21 @@ class PlanningService:
             }
         )
 
+    @staticmethod
+    def _hypothesis_aliases(
+        existing: tuple[Hypothesis, ...],
+        new: tuple[Hypothesis, ...],
+        proposed: tuple[Hypothesis, ...],
+    ) -> dict[HypothesisId, HypothesisId]:
+        canonical: dict[Fingerprint, HypothesisId] = {}
+        for hypothesis in (*existing, *new):
+            canonical.setdefault(hypothesis.dedup_key, hypothesis.id)
+        return {
+            hypothesis.id: canonical[hypothesis.dedup_key]
+            for hypothesis in proposed
+            if hypothesis.dedup_key in canonical
+        }
+
     def _new_hypotheses(
         self,
         engagement_id: EngagementId,
@@ -648,9 +723,7 @@ class PlanningService:
     def _is_duplicate(self, candidate: Intent, existing: tuple[Intent, ...]) -> bool:
         candidate_assets = set(candidate.asset_ids)
         return any(
-            intent.state not in {IntentState.COMPLETED, IntentState.FAILED, IntentState.CANCELLED}
-            and intent.action.fingerprint == candidate.action.fingerprint
-            and set(intent.asset_ids) == candidate_assets
+            intent.action.fingerprint == candidate.action.fingerprint and set(intent.asset_ids) == candidate_assets
             for intent in existing
         )
 

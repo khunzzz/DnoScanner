@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID
 
 from pydantic.dataclasses import dataclass
@@ -18,6 +18,7 @@ from dnoscanner.domain.ids import (
     BudgetId,
     EngagementId,
     ExecutionId,
+    IntentId,
     ObservationId,
     WorkspaceId,
 )
@@ -180,6 +181,7 @@ class ActionService:
                     actor,
                     correlation_id,
                     now,
+                    details={"action_kind": action.spec.kind, "target": action.spec.target},
                 ),
             )
             await uow.commit()
@@ -487,6 +489,51 @@ class ActionService:
             await uow.commit()
         return execution
 
+    async def complete_intent(
+        self,
+        workspace_id: WorkspaceId,
+        intent_id: IntentId,
+        state: ExecutionState,
+        *,
+        actor: str,
+        correlation_id: UUID,
+    ) -> bool:
+        now = self._clock.now()
+        async with self._uow_factory() as uow:
+            intent = await uow.intents.get(workspace_id, intent_id)
+            if intent is None:
+                await uow.commit()
+                return False
+            if intent.terminal:
+                await uow.commit()
+                return True
+            updated = intent.lease("workflow", now + timedelta(hours=1), now).dispatch("workflow", now)
+            if state == ExecutionState.SUCCEEDED:
+                updated = updated.complete("workflow", now)
+            elif state == ExecutionState.CANCELLED:
+                updated = updated.cancel("Workflow cancelled", now)
+            else:
+                updated = updated.fail("workflow", state.value, now)
+            await uow.intents.save(workspace_id, updated, intent.version)
+            await uow.events.append(
+                workspace_id,
+                EventEnvelope.create(
+                    event_type="intent.completed",
+                    schema_version=1,
+                    occurred_at=now,
+                    workspace_id=workspace_id,
+                    engagement_id=intent.engagement_id,
+                    aggregate_type="intent",
+                    aggregate_id=intent.id,
+                    aggregate_version=updated.version,
+                    actor=actor,
+                    correlation_id=correlation_id,
+                    payload={"state": updated.state.value},
+                ),
+            )
+            await uow.commit()
+        return True
+
     async def _engagement(
         self,
         uow: UnitOfWork,
@@ -542,6 +589,7 @@ class ActionService:
         actor: str,
         correlation_id: UUID,
         now: datetime,
+        details: dict[str, object] | None = None,
     ) -> EventEnvelope:
         return EventEnvelope.create(
             event_type=event_type,
@@ -554,5 +602,10 @@ class ActionService:
             aggregate_version=execution.version,
             actor=actor,
             correlation_id=correlation_id,
-            payload={"state": execution.state.value, "action_id": str(execution.action_id)},
+            payload={
+                "state": execution.state.value,
+                "action_id": str(execution.action_id),
+                "reason": execution.close_reason,
+                **(details or {}),
+            },
         )

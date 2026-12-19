@@ -5,10 +5,11 @@ from datetime import timedelta
 from uuid import uuid4
 
 from temporalio import activity
+from temporalio.exceptions import ApplicationError as TemporalApplicationError
 
-from dnoscanner.application.actions import ActionService, DispatchDecision, PreparedAction
+from dnoscanner.application.actions import ActionService, BudgetExceeded, DispatchDecision, PolicyDenied, PreparedAction
 from dnoscanner.contracts.workflows import IntentWorkflowInput
-from dnoscanner.domain.ledger import ExecutionRecord
+from dnoscanner.domain.ledger import ExecutionRecord, ExecutionState
 from dnoscanner.ports.clock import Clock
 from dnoscanner.ports.execution import ActionExecutor, ExecutorOutcome, ExecutorResult
 
@@ -92,20 +93,23 @@ class CoreActivities:
 
     @activity.defn
     async def dispatch_action(self, input: IntentWorkflowInput, prepared: PreparedAction) -> DispatchDecision:
-        return await self._actions.mark_dispatched(
-            input.workspace_id,
-            input.engagement_id,
-            prepared.execution.id,
-            prepared.execution.version,
-            input.budget_id,
-            input.budget_version,
-            input.estimate,
-            activity.info().activity_id,
-            origin=input.origin,
-            tcp_target=input.tcp_target,
-            actor=input.actor,
-            correlation_id=uuid4(),
-        )
+        try:
+            return await self._actions.mark_dispatched(
+                input.workspace_id,
+                input.engagement_id,
+                prepared.execution.id,
+                prepared.execution.version,
+                input.budget_id,
+                input.budget_version,
+                input.estimate,
+                activity.info().activity_id,
+                origin=input.origin,
+                tcp_target=input.tcp_target,
+                actor=input.actor,
+                correlation_id=uuid4(),
+            )
+        except (BudgetExceeded, PolicyDenied) as exc:
+            raise TemporalApplicationError(str(exc), type=type(exc).__name__, non_retryable=True) from exc
 
     @activity.defn
     async def execute_action(self, action: IntentWorkflowInput, attempt: int) -> ExecutorResult:
@@ -127,6 +131,16 @@ class CoreActivities:
         finally:
             heartbeat_task.cancel()
             await asyncio.gather(heartbeat_task, return_exceptions=True)
+
+    @activity.defn
+    async def complete_intent(self, input: IntentWorkflowInput, state: ExecutionState) -> bool:
+        return await self._actions.complete_intent(
+            input.workspace_id,
+            input.action.intent_id,
+            state,
+            actor=input.actor,
+            correlation_id=uuid4(),
+        )
 
     @activity.defn
     async def complete_action(

@@ -119,7 +119,12 @@ class SandboxService:
                     aggregate_version=intent.version,
                     actor=actor,
                     correlation_id=correlation_id,
-                    payload={"action_hash": spec.fingerprint.value, "sandbox": backend.value},
+                    payload={
+                        "action_hash": spec.fingerprint.value,
+                        "action_kind": spec.kind,
+                        "target": spec.target,
+                        "sandbox": backend.value,
+                    },
                 ),
             )
             await uow.commit()

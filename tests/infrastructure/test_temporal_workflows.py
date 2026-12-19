@@ -138,6 +138,7 @@ def activity_handlers(activities: CoreActivities):
         activities.dispatch_action,
         activities.execute_action,
         activities.complete_action,
+        activities.complete_intent,
     ]
 
 
@@ -206,6 +207,46 @@ async def test_temporal_approval_timeout_never_executes(
     assert result.state == ExecutionState.FAILED
     assert result.reason == "Approval expired"
     assert executor.calls == 0
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_budget_exhaustion_cancels_intent_without_execution(
+    temporal_environment: WorkflowEnvironment,
+    scope: Scope,
+    now: datetime,
+) -> None:
+    state, service, clock, workspace, engagement, budget = await setup_service(scope, now)
+    executor = SuccessfulExecutor()
+    activities = CoreActivities(service, executor, clock)
+    task_queue = f"core-{uuid4()}"
+    input = workflow_input(workspace, engagement, budget, now).model_copy(update={"estimate": Usage(requests=6)})
+    async with Worker(
+        temporal_environment.client,
+        task_queue=task_queue,
+        workflows=[IntentWorkflow],
+        activities=activity_handlers(activities),
+    ):
+        handle = await temporal_environment.client.start_workflow(
+            IntentWorkflow.run,
+            input,
+            id=f"intent-{uuid4()}",
+            task_queue=task_queue,
+        )
+        await wait_for_approval(handle)
+        await handle.execute_update(IntentWorkflow.approve, "operator")
+        result = await handle.result()
+        history = await handle.fetch_history()
+        replayer = Replayer(workflows=[IntentWorkflow], data_converter=pydantic_data_converter)
+        replay = await replayer.replay_workflow(history)
+        assert not replay.replay_failure
+
+    assert result.state == ExecutionState.CANCELLED
+    assert result.reason == "Budget limit would be exceeded"
+    assert executor.calls == 0
+    async with InMemoryUnitOfWork(state) as uow:
+        execution = await uow.executions.get(workspace.id, result.execution_id)
+        await uow.commit()
+    assert execution is not None and execution.state == ExecutionState.CANCELLED
 
 
 @pytest.mark.asyncio(loop_scope="module")

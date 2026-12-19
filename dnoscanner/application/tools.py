@@ -205,7 +205,13 @@ class WorkspaceToolService:
                     aggregate_version=intent.version,
                     actor=actor,
                     correlation_id=correlation_id,
-                    payload={"action_hash": spec.fingerprint.value, "tool": name, "tool_version": version},
+                    payload={
+                        "action_hash": spec.fingerprint.value,
+                        "action_kind": spec.kind,
+                        "target": spec.target,
+                        "tool": name,
+                        "tool_version": version,
+                    },
                 ),
             )
             await uow.commit()

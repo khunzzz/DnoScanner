@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from playwright.async_api import Route, StorageState, async_playwright
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from dnoscanner.contracts.browser import BrowserCapture, BrowserCaptureRequest, BrowserLogEntry
+from dnoscanner.contracts.browser import BrowserCapture, BrowserCaptureRequest, BrowserForm, BrowserLogEntry
 from dnoscanner.contracts.mailbox import MailChallenge
 from dnoscanner.contracts.registration import RegistrationBrowserResult, RegistrationRequest
 from dnoscanner.domain.common import utc_now
@@ -117,6 +117,16 @@ class PlaywrightBrowserEngine:
                     await page.wait_for_load_state("networkidle", timeout=2000)
                 screenshot = await page.screenshot(full_page=request.full_page, type="png")
                 dom = (await page.content()).encode("utf-8")
+                surface = await page.evaluate(
+                    """() => ({
+                        links: Array.from(document.querySelectorAll('a[href]')).map(link => link.href),
+                        forms: Array.from(document.forms).map(form => ({
+                            action: form.action || window.location.href,
+                            method: (form.method || 'get').toUpperCase(),
+                            fields: Array.from(form.elements).map(element => element.name).filter(Boolean)
+                        }))
+                    })"""
+                )
                 title = await page.title()
                 final_url = page.url
                 status_code = response.status if response is not None else None
@@ -140,6 +150,8 @@ class PlaywrightBrowserEngine:
                     status_code=status_code,
                     request_count=request_count(),
                     target_build=target_build,
+                    links=tuple(item for item in surface["links"] if isinstance(item, str)),
+                    forms=tuple(BrowserForm.model_validate(item) for item in surface["forms"]),
                 )
             finally:
                 await browser.close()

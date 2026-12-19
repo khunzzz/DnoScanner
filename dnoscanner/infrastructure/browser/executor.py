@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from dnoscanner.application.browser_surface import BrowserSurfaceService
 from dnoscanner.application.evidence import EvidenceService
 from dnoscanner.application.observations import ObservationService
 from dnoscanner.application.sessions import SessionBroker
@@ -41,6 +42,7 @@ class PlaywrightBrowserExecutor:
         self._evidence = evidence
         self._observations = observations
         self._clock = clock
+        self._surface = BrowserSurfaceService(uow_factory, vault, evidence, clock)
 
     async def execute(
         self,
@@ -104,6 +106,16 @@ class PlaywrightBrowserExecutor:
                 evidence_role,
                 secrets,
             )
+            source_evidence = next(
+                item for item in evidence if item.artifact.media_type == "text/html" and item.redaction_of is None
+            )
+            surface = await self._surface.capture(
+                context,
+                action,
+                capture,
+                source_evidence.id,
+                AssetId(deterministic_id("dnoscanner.asset.v1", (str(action.engagement_id), origin.key))),
+            )
             observation = Observation(
                 id=observation_id,
                 engagement_id=action.engagement_id,
@@ -111,7 +123,10 @@ class PlaywrightBrowserExecutor:
                 source="browser.playwright",
                 observed_at=self._clock.now(),
                 evidence_ids=tuple(item.id for item in evidence),
-                summary=f"Browser GET {path} returned {capture.status_code}; console={len(capture.console)} errors={len(capture.page_errors)}",
+                summary=(
+                    f"Browser GET {path} returned {capture.status_code}; console={len(capture.console)} "
+                    f"errors={len(capture.page_errors)}; templates={surface.templates}"
+                ),
             )
             asset_id = AssetId(deterministic_id("dnoscanner.asset.v1", (str(action.engagement_id), origin.key)))
             coverage_id = await self._coverage(context, action, origin, path, role, asset_id)
@@ -145,6 +160,10 @@ class PlaywrightBrowserExecutor:
                             "console_count": len(capture.console),
                             "page_error_count": len(capture.page_errors),
                             "trace": capture.trace is not None,
+                            "templates": surface.templates,
+                            "links": surface.links,
+                            "forms": surface.forms,
+                            "out_of_scope": surface.out_of_scope,
                             "evidence_ids": [str(item.id) for item in evidence],
                         },
                     ),

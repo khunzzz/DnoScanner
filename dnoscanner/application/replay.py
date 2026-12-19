@@ -136,7 +136,12 @@ class ReplayService:
                     aggregate_version=intent.version,
                     actor=actor,
                     correlation_id=correlation_id,
-                    payload={"action_hash": spec.fingerprint.value, "replay_mode": replay_mode.value},
+                    payload={
+                        "action_hash": spec.fingerprint.value,
+                        "action_kind": spec.kind,
+                        "target": spec.target,
+                        "replay_mode": replay_mode.value,
+                    },
                 ),
             )
             await uow.commit()

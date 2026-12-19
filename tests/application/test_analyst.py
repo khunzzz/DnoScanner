@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from click.testing import CliRunner
 
 from dnoscanner.application.analyst import EngagementAnalystService
 from dnoscanner.application.context import ContextCompiler
+from dnoscanner.cli import cli
 from dnoscanner.domain.brief import ResearchTask
 from dnoscanner.domain.engagement import Engagement, Goal, Scope
 from dnoscanner.domain.graphs import DomainGraph, GraphKind, GraphNode, Provenance, ProvenanceStatus
@@ -50,7 +54,11 @@ class FakeAnalyst:
 
 
 @pytest.mark.asyncio
-async def test_analyst_brief_is_idempotent_and_feeds_planner(scope: Scope, now: datetime) -> None:
+async def test_analyst_brief_is_idempotent_and_feeds_planner(
+    scope: Scope,
+    now: datetime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     state = InMemoryState()
     workspace_id = new_id()
     engagement = Engagement.create(workspace_id, "shop", scope, created_at=now).with_goals(
@@ -104,3 +112,23 @@ async def test_analyst_brief_is_idempotent_and_feeds_planner(scope: Scope, now: 
         await uow.commit()
     assert compiled.context.research_queue == first.brief.research_queue
     assert "coupon reuse after refund" in compiled.context.render_prompt()
+
+    monkeypatch.setattr("dnoscanner.cli_commands.analyst._container", lambda state: SimpleNamespace(analyst=service))
+    plain = await asyncio.to_thread(
+        lambda: CliRunner().invoke(
+            cli,
+            [
+                "--workspace",
+                str(workspace_id),
+                "--engagement",
+                str(engagement.id),
+                "brief",
+                "show",
+                "--plain",
+            ],
+        )
+    )
+    assert plain.exit_code == 0, plain.output
+    assert "Shop with coupon payments" in plain.output
+    assert "Check coupon reuse after refund" in plain.output
+    assert "Critical value flow" in plain.output

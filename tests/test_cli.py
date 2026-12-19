@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from click.testing import CliRunner
 
 from dnoscanner import __version__
@@ -126,3 +127,25 @@ def test_knowledge_and_domain_pack_help() -> None:
     for command in (["knowledge", "search", "--help"], ["domain-pack", "install", "--help"]):
         result = CliRunner().invoke(cli, command)
         assert result.exit_code == 0
+
+
+@pytest.mark.asyncio
+async def test_temporal_client_uses_pydantic_converter(monkeypatch: pytest.MonkeyPatch) -> None:
+    from temporalio.client import Client
+    from temporalio.contrib.pydantic import pydantic_data_converter
+
+    from dnoscanner.cli_support import CliState, _temporal_client
+    from dnoscanner.settings import CoreSettings
+
+    captured = {}
+    client = object()
+
+    async def connect(*args, **kwargs):
+        captured.update(kwargs)
+        return client
+
+    monkeypatch.setattr(Client, "connect", connect)
+    state = CliState(CoreSettings(), None, None, False)
+
+    assert await _temporal_client(state) is client
+    assert captured["data_converter"] is pydantic_data_converter

@@ -31,6 +31,12 @@ class BrowserLogEntry(BrowserModel):
     location_url: str = ""
 
 
+class BrowserForm(BrowserModel):
+    action: str
+    method: str = "GET"
+    fields: tuple[str, ...] = ()
+
+
 class BrowserCapture(BrowserModel):
     screenshot: bytes
     dom: bytes
@@ -42,6 +48,8 @@ class BrowserCapture(BrowserModel):
     status_code: int | None = Field(default=None, ge=100, le=599)
     request_count: int = Field(ge=1)
     target_build: str = "unknown"
+    links: tuple[str, ...] = ()
+    forms: tuple[BrowserForm, ...] = ()
 
 
 class BrowserCaptureResult(BrowserModel):

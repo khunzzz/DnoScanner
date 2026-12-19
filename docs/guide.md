@@ -173,6 +173,7 @@ uv run dnoscanner model doctor --probe
 ```bash
 uv run dnoscanner brief run
 uv run dnoscanner brief show
+uv run dnoscanner brief show --plain  # человекочитаемый анализ, research queue и blockers
 uv run dnoscanner threat-model show
 uv run dnoscanner research queue
 ```
@@ -227,7 +228,15 @@ uv run dnoscanner run abort
 
 В Textual dashboard клавиши `p`, `r`, `x` означают pause, resume и abort; `q` закрывает экран.
 
-Planner видит каталог доступных actions и реальные request template IDs. Неизменное состояние пропускает LLM-вызов. После observations autonomous workflow просыпается через domain event; `--interval` остаётся heartbeat fallback.
+Для обычных живых логов без dashboard:
+
+```bash
+uv run dnoscanner run logs
+```
+
+Команда показывает planning decisions, model tokens/cache, ошибки и execution statuses. Используй `run logs --once` для разового вывода, `--after CURSOR` для продолжения и `--all` для per-artifact evidence events. Строка `WAIT` означает обязательный approval; action ID и execution ID для проверки находятся в `run watch --once`.
+
+Planner видит каталог доступных actions и реальные request template IDs. Неизменное состояние пропускает LLM-вызов. Одинаковые action fingerprint и assets дедуплицируются включая completed/failed/cancelled attempts: autonomous режим не повторяет старый capture или expired approval вслепую. Для осознанного повтора используйте отдельную CLI-команда replay/capture. После observations autonomous workflow просыпается через domain event; `--interval` остаётся heartbeat fallback.
 
 Finding candidates, предложенные planner, автоматически проходят детерминированную validation и настроенный verifier. Подтверждение записывает goal proofs и позволяет завершить engagement без отдельного LLM-запроса. Raw sensitive evidence не отправляется verifier: используются redacted версии и ограниченные текстовые slices.
 
@@ -269,6 +278,8 @@ uv run dnoscanner browser capture http://127.0.0.1:8080/account \
 ```
 
 Сохраняются DOM, скриншот, console/page errors, metadata и опциональный Playwright trace. Scoped route guard проверяет подресурсы и redirects. Для production предусмотрен sandbox profile с pinned image; host mode предназначен для разработки.
+
+Ссылки и GET/POST-формы автоматически превращаются в scoped request templates и coverage cells, поэтому следующий planning round видит новые маршруты без ручного HAR import. Out-of-scope URL пропускаются. Sensitive query values заменяются secret references; POST body создаётся из имён полей с пустыми значениями. Повторный capture не дублирует шаблоны, а формы разных ролей хранятся раздельно. Количество новых шаблонов видно в `run logs` после строки `Browser capture`.
 
 ## Sandbox
 

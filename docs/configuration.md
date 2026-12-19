@@ -50,6 +50,7 @@ LLM выключена по умолчанию.
 | `DNOSCANNER_AGENTS__KIND` | `local` | `local`, `openrouter`, `deepseek`, `glm`, `kimi`, `kimi-subscription`, `glm-subscription`. |
 | `DNOSCANNER_AGENTS__MODEL` | пусто | Имя модели; обязательно при включённом провайдере. |
 | `DNOSCANNER_AGENTS__API_KEY` | не задан | Ключ удалённого провайдера; хранится как `SecretStr`. |
+| `DNOSCANNER_AGENTS__API_KEY_FILE` | не задан | Альтернатива API_KEY: путь к файлу с ключом; содержимое читается только при создании provider client. Нельзя использовать вместе с API_KEY. |
 | `DNOSCANNER_AGENTS__BASE_URL` | endpoint выбранного provider | OpenAI-compatible base URL. Произвольный URL разрешён для local и официальных subscription endpoints. |
 | `DNOSCANNER_AGENTS__ALLOW_TARGET_DATA` | `false` | Явное разрешение передавать target data удалённому провайдеру. |
 
@@ -78,6 +79,15 @@ uv run dnoscanner model doctor
 ```
 
 Перед включением `ALLOW_TARGET_DATA` утвердите provider data policy: какие target names, URLs, ответы и evidence могут покидать контур. `model doctor` маскирует ключ и выводит только признак его наличия.
+
+Вместо environment variable с ключом можно использовать файл:
+
+```bash
+chmod 600 /secure/path/provider.key
+export DNOSCANNER_AGENTS__API_KEY_FILE=/secure/path/provider.key
+```
+
+Файл должен содержать только ключ. Путь может использоваться всеми agent roles и сохраняется в environment worker без добавления самого ключа в Temporal history.
 
 Предустановленные endpoints:
 
