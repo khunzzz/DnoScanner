@@ -8,13 +8,16 @@ import pytest
 
 from dnoscanner.application.errors import OptimisticConcurrencyError
 from dnoscanner.application.planning import PlanningService, PlanningSignals
+from dnoscanner.contracts.traffic import BodySpec, RequestTemplate
 from dnoscanner.domain.budget import BudgetAccount, Usage
+from dnoscanner.domain.common import deterministic_id
 from dnoscanner.domain.coverage import CoverageRecord, ObservationBounds, WebCoverageCell
 from dnoscanner.domain.engagement import Engagement, Goal, Scope, Workspace
 from dnoscanner.domain.errors import InvariantViolation
+from dnoscanner.domain.evidence import ArtifactRef
 from dnoscanner.domain.execution import ActionSpec, Intent, IntentState
 from dnoscanner.domain.hypothesis import Hypothesis, NegativeResult
-from dnoscanner.domain.ids import AssetId, EngagementId, EvidenceId, WorkspaceId, new_id
+from dnoscanner.domain.ids import AssetId, EngagementId, EvidenceId, RequestTemplateId, WorkspaceId, new_id
 from dnoscanner.domain.planning import CompletionStatus, PlanningState, RecoveryAction
 from dnoscanner.infrastructure.persistence.memory import InMemoryState, InMemoryUnitOfWork
 from dnoscanner.ports.agents import PlannerFailureKind, PlannerProposal, PlanningContext
@@ -69,6 +72,38 @@ def make_intent(engagement_id: EngagementId, asset_id: AssetId, now: datetime, n
     )
 
 
+def make_template(
+    engagement_id: EngagementId,
+    scope: Scope,
+    now: datetime,
+    *,
+    method: str = "GET",
+    path: str = "/account",
+    body_role: str | None = None,
+) -> RequestTemplate:
+    body = None
+    if body_role is not None:
+        artifact = ArtifactRef.create(
+            engagement_id,
+            b"email=&password=",
+            "application/x-www-form-urlencoded",
+            body_role,
+            created_at=now,
+        )
+        body = BodySpec(artifact=artifact, media_type="application/x-www-form-urlencoded")
+    return RequestTemplate(
+        id=RequestTemplateId(new_id()),
+        engagement_id=engagement_id,
+        origin=scope.origins[0],
+        method=method,
+        path=path,
+        body=body,
+        source_evidence_id=EvidenceId(new_id()),
+        source_role="anonymous",
+        created_at=now,
+    )
+
+
 def make_hypothesis(engagement_id: EngagementId, asset_id: AssetId, now: datetime) -> Hypothesis:
     return Hypothesis.create(
         engagement_id,
@@ -83,6 +118,70 @@ def make_hypothesis(engagement_id: EngagementId, asset_id: AssetId, now: datetim
         "Access denied",
         created_at=now,
     )
+
+
+@pytest.mark.asyncio
+async def test_coverage_first_starts_browser_without_llm(scope: Scope, now: datetime) -> None:
+    agent = FakeAgent([])
+    state, _, workspace, engagement, _ = await setup(scope, now, agent)
+    service = PlanningService(
+        lambda: InMemoryUnitOfWork(state),
+        FixedClock(now),
+        agent,
+        action_kinds=("browser.capture",),
+    )
+
+    result = await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
+
+    assert not result.planner_called
+    assert not agent.contexts
+    assert len(result.accepted_intent_ids) == 1
+    async with InMemoryUnitOfWork(state) as uow:
+        intent = await uow.intents.get(workspace.id, result.accepted_intent_ids[0])
+        planning = await uow.planning.list(workspace.id, engagement.id)
+        await uow.commit()
+    assert intent is not None
+    assert intent.action.kind == "browser.capture"
+    assert intent.action.parameters["path"] == "/"
+    assert intent.action.parameters["max_requests"] == 20
+    assert planning[0].rounds[-1].planner_called is False
+
+
+@pytest.mark.asyncio
+async def test_coverage_first_replays_safe_and_browser_form_templates_without_llm(
+    scope: Scope,
+    now: datetime,
+) -> None:
+    engagement_id = EngagementId(new_id())
+    asset_id = AssetId(deterministic_id("dnoscanner.asset.v1", (str(engagement_id), scope.origins[0].key)))
+    templates = (
+        make_template(engagement_id, scope, now),
+        make_template(engagement_id, scope, now, method="POST", path="/login", body_role="browser.form"),
+        make_template(engagement_id, scope, now, method="POST", path="/imported", body_role="anonymous"),
+    )
+    agent = FakeAgent([])
+    state, service, workspace, engagement, _ = await setup(scope, now, agent, engagement_id)
+    async with InMemoryUnitOfWork(state) as uow:
+        for template in templates:
+            await uow.request_templates.add(workspace.id, template)
+            cell = WebCoverageCell(asset_id, template.path, template.method, template.source_role, "unassessed")
+            await uow.coverage.add(workspace.id, CoverageRecord.unexplored(engagement.id, cell))
+        await uow.commit()
+
+    result = await service.run_round(workspace.id, engagement.id, actor="planner", correlation_id=uuid4())
+
+    assert not result.planner_called
+    assert not agent.contexts
+    assert len(result.accepted_intent_ids) == 2
+    async with InMemoryUnitOfWork(state) as uow:
+        intents = await uow.intents.list(workspace.id, engagement.id)
+        await uow.commit()
+    assert {intent.action.parameters["template_id"] for intent in intents} == {
+        str(templates[0].id),
+        str(templates[1].id),
+    }
+    login = next(intent for intent in intents if intent.action.parameters["template_id"] == str(templates[1].id))
+    assert login.action.side_effecting
 
 
 @pytest.mark.asyncio

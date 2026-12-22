@@ -109,13 +109,21 @@ export DNOSCANNER_AGENTS__API_KEY_FILE=/secure/path/provider.key
 export DNOSCANNER_TELEMETRY__METRICS_ENDPOINT='http://127.0.0.1:4318'
 export DNOSCANNER_TELEMETRY__SERVICE_NAME='dnoscanner'
 export DNOSCANNER_TELEMETRY__EXPORT_INTERVAL_MS=10000
+export DNOSCANNER_TELEMETRY__LOG_LEVEL='INFO'
+export DNOSCANNER_TELEMETRY__LOG_FORMAT='json'
 ```
 
 | Переменная | По умолчанию | Ограничение |
 |---|---|---|
 | `DNOSCANNER_TELEMETRY__METRICS_ENDPOINT` | не задан | Без него SDK metrics не экспортируются. |
-| `DNOSCANNER_TELEMETRY__SERVICE_NAME` | `dnoscanner` | Имя сервиса в telemetry. |
+| `DNOSCANNER_TELEMETRY__SERVICE_NAME` | `dnoscanner` | Имя сервиса в telemetry и поле `service` в JSON-логах. |
 | `DNOSCANNER_TELEMETRY__EXPORT_INTERVAL_MS` | `10000` | От 100 до 300000 ms. |
+| `DNOSCANNER_TELEMETRY__LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` или `CRITICAL` (регистр не важен). |
+| `DNOSCANNER_TELEMETRY__LOG_FORMAT` | `console` | `console` для терминала или `json` (NDJSON по одной записи на строку) для log collectors. |
+
+Runtime logs пишутся **в stderr** и не попадают в stdout, поэтому машинный JSON stdout (`--json`) не смешивается с логами. Логирование включается при старте CLI (включая `worker run` и `worker serve`). Формат `console` печатает строки `timestamp LEVEL logger message key=value ...`; формат `json` — объекты с `timestamp`, `level`, `logger`, `service`, `message`, correlation-полями и структурными extras (`action_kind`, `outcome`, `duration_ms`, `failure_reason` и др.).
+
+В planning, analyst и Temporal activities контекст (`correlation_id`, `engagement_id`, `action_id`) привязывается автоматически через context variables. Сообщения, extras и stack trace проходят redaction: маскируются `token=...`, `password=...`, `Bearer ...` и поля со значениями `authorization`, `cookie`, `credential`, `secret`, `api_key` и т.п. При уровне выше `DEBUG` внутренние INFO-логи `httpx`, `httpcore`, `openai` и `temporalio` приглушаются до `WARNING`. Глобальный флаг CLI `--log-level` временно переопределяет `log_level` для одного запуска.
 
 Raw HTTP/DB payload auto-instrumentation не включается этой настройкой. Для оценки стоимости autonomous режима экспортируются фактические input/output tokens, provider cache reads/writes и число planning rounds, пропущенных без LLM (`dnoscanner.planning.skipped_llm_calls`).
 

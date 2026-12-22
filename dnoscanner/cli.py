@@ -10,6 +10,7 @@ from .application.errors import ApplicationError
 from .cli_commands import register_commands
 from .cli_support import CliState
 from .settings import get_settings
+from .telemetry import configure_logging
 
 
 class GreenblastGroup(click.Group):
@@ -27,9 +28,22 @@ class GreenblastGroup(click.Group):
 @click.option("--workspace", type=UUID, envvar="DNOSCANNER_WORKSPACE")
 @click.option("--engagement", type=UUID, envvar="DNOSCANNER_ENGAGEMENT")
 @click.option("--json", "json_output", is_flag=True)
+@click.option("--log-level", type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR"], case_sensitive=False))
 @click.pass_context
-def cli(ctx: click.Context, workspace: UUID | None, engagement: UUID | None, json_output: bool) -> None:
-    ctx.obj = CliState(get_settings(), workspace, engagement, json_output)
+def cli(
+    ctx: click.Context,
+    workspace: UUID | None,
+    engagement: UUID | None,
+    json_output: bool,
+    log_level: str | None,
+) -> None:
+    settings = get_settings()
+    if log_level is not None:
+        settings = settings.model_copy(
+            update={"telemetry": settings.telemetry.model_copy(update={"log_level": log_level.upper()})}
+        )
+    configure_logging(settings.telemetry)
+    ctx.obj = CliState(settings, workspace, engagement, json_output)
 
 
 @cli.command()

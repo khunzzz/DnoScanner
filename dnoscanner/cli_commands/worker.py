@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import ssl
 from collections.abc import Callable
 from pathlib import Path
@@ -19,6 +20,8 @@ from dnoscanner.infrastructure.security.oidc import OIDCAuthenticator
 from dnoscanner.infrastructure.security.tls import MutualTLSConfig, create_server_context
 from dnoscanner.infrastructure.temporal.control import TemporalAutonomousControlGateway, TemporalEventPublisher
 
+logger = logging.getLogger(__name__)
+
 
 def register(cli: click.Group) -> None:
     @cli.group()
@@ -30,30 +33,49 @@ def register(cli: click.Group) -> None:
     def worker_run(ctx: click.Context) -> None:
         state = _state(ctx)
         core = _container(state)
+        settings = state.settings
 
         async def run() -> None:
             client = await _temporal_client(state)
             relay = PostgresOutboxRelay(
-                state.settings.database.dsn.get_secret_value(),
+                settings.database.dsn.get_secret_value(),
                 TemporalEventPublisher(client),
                 pool=core.database_pool,
             )
 
             async def publish_events() -> None:
                 while True:
-                    await relay.run_once()
+                    try:
+                        published = await relay.run_once()
+                        if published:
+                            logger.debug("outbox relay published events", extra={"published": published})
+                    except Exception as exc:
+                        logger.error(
+                            "outbox relay iteration failed",
+                            extra={"error": f"{type(exc).__name__}: {exc}"[:300]},
+                        )
                     await asyncio.sleep(0.2)
 
             relay_task = asyncio.create_task(publish_events())
             try:
+                logger.info(
+                    "temporal worker starting",
+                    extra={
+                        "task_queue": settings.temporal.task_queue,
+                        "temporal_address": settings.temporal.address,
+                        "namespace": settings.temporal.namespace,
+                    },
+                )
                 async with Worker(
                     client,
-                    task_queue=state.settings.temporal.task_queue,
+                    task_queue=settings.temporal.task_queue,
                     workflows=list(core.workflows()),
                     activities=list(core.activity_handlers()),
                 ):
+                    logger.info("temporal worker ready", extra={"task_queue": settings.temporal.task_queue})
                     await asyncio.Event().wait()
             finally:
+                logger.info("temporal worker shutting down")
                 relay_task.cancel()
                 await asyncio.gather(relay_task, return_exceptions=True)
                 await core.close()
@@ -120,6 +142,7 @@ def register(cli: click.Group) -> None:
                     host=host,
                     port=port,
                     log_level="info",
+                    log_config=None,
                     ssl_context_factory=ssl_factory,
                 )
             )

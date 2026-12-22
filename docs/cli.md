@@ -14,7 +14,8 @@ uv run dnoscanner [GLOBAL_OPTIONS] COMMAND [ARGS]
 |---|---|
 | `--workspace UUID` | Текущий workspace. Можно задать через `DNOSCANNER_WORKSPACE`. |
 | `--engagement UUID` | Текущий engagement. Можно задать через `DNOSCANNER_ENGAGEMENT`. |
-| `--json` | JSON-вывод. Ставится до названия команды. |
+| `--json` | JSON-вывод. Ставится до названия команды. Для `run logs` выводит NDJSON. |
+| `--log-level LEVEL` | `DEBUG`, `INFO`, `WARNING` или `ERROR` для runtime-логов текущего процесса в stderr. |
 | `--version` | Версия пакета. |
 | `--help` | Справка по текущей команде. |
 
@@ -93,7 +94,23 @@ uv run dnoscanner run abort
 uv run dnoscanner run logs [--once] [--after CURSOR] [--all]
 ```
 
-`run logs` печатает обычный live stream без Textual: planning decisions, model tokens/cache, failures, intents, browser/execution/verification statuses. По умолчанию скрывает повторяющиеся per-artifact `evidence.captured`; `--all` включает их. `--once` выводит текущие события и завершается. `WAIT` обозначает обязательный approval; action ID для решения показывает `run watch --once`.
+`run logs` печатает читаемый live stream без Textual:
+
+- `PLAN` — режим (deterministic coverage или LLM model), proposed/accepted intents и гипотезы/findings, `Failure: <kind>: <failure_reason>` (HTTP status и redacted ответ провайдера или timeout) и `Tokens: input/output/cache; duration`;
+- `ANALYSIS` — завершение с числом abuse cases, research tasks и unknowns, токенами и длительностью; сбой анализа выводится отдельной строкой `ERROR ANALYSIS failed (<kind>)` с причиной;
+- `ACTION` / `DONE` / `START` — тип действия (`action_kind`), цель и результат (`requests`, HTTP/шаблоны для browser capture);
+- `ERROR` — причина сбоя (`action.failed`, `intent.completed` со `failed`, `action.unknown_outcome` с напоминанием о reconciliation), `WAIT` — ожидающий approval.
+
+По умолчанию скрываются повторяющиеся per-artifact `evidence.captured`; `--all` включает их. `--once` выводит текущие события и завершается. `uv run dnoscanner --json run logs --once` печатает NDJSON (`WatchEvent` JSON на строку, секреты заменены на `[redacted]`). `WAIT` обозначает обязательный approval; action ID для решения показывает `run watch --once`.
+
+Если LLM при `brief run` возвращает HTTP-ошибку, таймаут или невалидную схему, команда больше не падает с общим «empty business summary»: она записывает событие `brief.failed` с причиной и завершается с ошибкой вида `Analyst LLM failed (<kind>): HTTP <status>: <reason>`. Для детальных логов воркера (prepare/dispatch/execute action, token usage, stack traces с redaction) используйте stderr процесса `worker run`:
+
+```bash
+DNOSCANNER_TELEMETRY__LOG_FORMAT=json uv run dnoscanner worker run
+uv run dnoscanner --log-level DEBUG worker run
+```
+
+Autonomous workflow сначала выполняет coverage-first baseline без LLM: capture `/` для origin без templates, затем непокрытые GET/HEAD/OPTIONS и POST только из browser forms. Side-effecting POST по-прежнему требует approval. Когда свободных baseline cells не остаётся, подключается LLM для гипотез и нестандартных действий. Shadow rounds всегда остаются LLM-only и не создают intents.
 
 Autonomous workflow просыпается по domain events через outbox/Temporal signal. Параметр `--interval` задаёт heartbeat fallback. Неизменный state hash и уже доказанные goals не создают LLM-вызовы. Завершённые и активные одинаковые actions не запускаются повторно. `run abort` немедленно уведомляет активные child workflows, включая ожидающие approval. Finding candidates автоматически передаются в verification workflow.
 

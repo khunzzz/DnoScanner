@@ -36,6 +36,7 @@ WATCH_DETAIL_FIELDS = {
     "endpoints",
     "evidence_count",
     "exit_code",
+    "failure_kind",
     "failure_reason",
     "finding_id",
     "input_tokens",
@@ -46,6 +47,7 @@ WATCH_DETAIL_FIELDS = {
     "network_count",
     "network_denied",
     "normalized_count",
+    "observation_id",
     "observations",
     "output_count",
     "output_tokens",
@@ -59,6 +61,7 @@ WATCH_DETAIL_FIELDS = {
     "reason",
     "registration",
     "replay_mode",
+    "requests",
     "request_count",
     "research_tasks",
     "sandbox",
@@ -168,16 +171,41 @@ class WatchService:
             return f"{payload.get('method', '?')} {payload.get('path', '/')} {status} role={payload.get('role', '?')}"
         if event.event_type == "brief.updated":
             return (
-                f"Analysis updated: research={payload.get('research_tasks', 0)} "
-                f"unknowns={payload.get('unknowns', 0)}; use brief show --plain"
+                f"Analysis updated ({payload.get('model_id', 'model')}): research={payload.get('research_tasks', 0)} "
+                f"abuse_cases={payload.get('abuse_cases', 0)} unknowns={payload.get('unknowns', 0)}"
+            )
+        if event.event_type == "brief.failed":
+            return (
+                f"Analysis failed ({payload.get('failure_kind', 'error')}): {payload.get('reason') or 'unknown error'}"
             )
         if event.event_type.startswith("engagement."):
             return str(payload.get("state") or payload.get("name") or event.aggregate_id)
         if event.event_type.startswith("planning."):
-            return (
+            base = (
                 f"completion={payload.get('completion', 'unknown')} "
                 f"accepted={payload.get('accepted_intents', 0)} duplicates={payload.get('duplicates', 0)}"
             )
+            if payload.get("planner_failure"):
+                return (
+                    f"{base} planner_failure={payload['planner_failure']} reason={payload.get('failure_reason') or '-'}"
+                )
+            return base
+        if event.event_type in {"action.succeeded", "action.failed", "action.unknown_outcome"}:
+            kind = payload.get("action_kind") or "action"
+            state = payload.get("state") or event.event_type.rsplit(".", 1)[-1]
+            target = payload.get("target")
+            reason = f" reason={payload['reason']}" if payload.get("reason") else ""
+            return f"{kind} {state} target={target}{reason}" if target else f"{kind} {state}{reason}"
+        if event.event_type == "intent.completed":
+            kind = payload.get("action_kind") or "intent"
+            target = payload.get("target")
+            reason = (
+                f" reason={payload['reason']}"
+                if payload.get("reason") and payload.get("reason") != payload.get("state")
+                else ""
+            )
+            base = f"{kind} {payload.get('state', 'completed')}"
+            return f"{base} target={target}{reason}" if target else f"{base}{reason}"
         if event.event_type.startswith("execution."):
             return str(payload.get("state") or payload.get("reason") or event.aggregate_id)
         return f"{event.aggregate_type} {event.aggregate_id}"

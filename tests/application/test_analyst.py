@@ -132,3 +132,37 @@ async def test_analyst_brief_is_idempotent_and_feeds_planner(
     assert "Shop with coupon payments" in plain.output
     assert "Check coupon reuse after refund" in plain.output
     assert "Critical value flow" in plain.output
+
+
+@pytest.mark.asyncio
+async def test_analyst_failure_emits_brief_failed_event_and_reraises(now: datetime, scope: Scope) -> None:
+    from dnoscanner.ports.analyst import AnalystExecutionError
+
+    state = InMemoryState()
+    workspace_id = new_id()
+    engagement = Engagement.create(workspace_id, "shop", scope, created_at=now)
+    async with InMemoryUnitOfWork(state) as uow:
+        await uow.engagements.add(workspace_id, engagement)
+        await uow.commit()
+
+    class FailingAnalyst:
+        async def analyze(self, context: PlanningContext) -> AnalystResult:
+            raise AnalystExecutionError("unavailable", "HTTP 401: invalid credentials")
+
+    service = EngagementAnalystService(
+        lambda: InMemoryUnitOfWork(state),
+        FailingAnalyst(),
+        ContextCompiler(None),
+        FixedClock(now),
+    )
+
+    with pytest.raises(AnalystExecutionError, match="HTTP 401"):
+        await service.run(workspace_id, engagement.id, actor="operator", correlation_id=uuid4())
+
+    event_types = [event.event_type for event in state.events]
+    assert "brief.started" in event_types
+    assert "brief.failed" in event_types
+    assert "brief.updated" not in event_types
+    failed = next(event for event in state.events if event.event_type == "brief.failed")
+    assert failed.payload["failure_kind"] == "unavailable"
+    assert failed.payload["reason"] == "HTTP 401: invalid credentials"

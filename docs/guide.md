@@ -234,7 +234,9 @@ uv run dnoscanner run abort
 uv run dnoscanner run logs
 ```
 
-Команда показывает planning decisions, model tokens/cache, ошибки и execution statuses. Используй `run logs --once` для разового вывода, `--after CURSOR` для продолжения и `--all` для per-artifact evidence events. Строка `WAIT` означает обязательный approval; action ID и execution ID для проверки находятся в `run watch --once`.
+Команда показывает planning decisions (mode/model, предложенные и принятые действия, причину сбоя LLM с HTTP-статусом, токены и длительность), результаты `brief run` (`ANALYSIS completed` или `ERROR ANALYSIS failed` с причиной), тип действия и его цель, execution statuses и причины ошибок. Используй `run logs --once` для разового вывода, `--after CURSOR` для продолжения и `--all` для per-artifact evidence events. Глобальный флаг `--json` перед командой (`uv run dnoscanner --json run logs`) переключает вывод на NDJSON. Строка `WAIT` означает обязательный approval; action ID и execution ID для проверки находятся в `run watch --once`. Структурные runtime-логи воркера (prepare/dispatch/execute и LLM-вызовы) пишутся в stderr процесса `worker run` и настраиваются через `DNOSCANNER_TELEMETRY__LOG_FORMAT` и `DNOSCANNER_TELEMETRY__LOG_LEVEL`.
+
+До вызова модели coverage-first planner выполняет базовый обход без LLM: capture `/`, если у origin нет templates, затем unexplored GET/HEAD/OPTIONS. POST выбирается детерминированно только для пустых browser-form templates и требует approval; POST из HAR в baseline автоматически не запускается. LLM подключается после исчерпания baseline cells для гипотез и других исследований.
 
 Planner видит каталог доступных actions и реальные request template IDs. Неизменное состояние пропускает LLM-вызов. Одинаковые action fingerprint и assets дедуплицируются включая completed/failed/cancelled attempts: autonomous режим не повторяет старый capture или expired approval вслепую. Для осознанного повтора используйте отдельную CLI-команда replay/capture. После observations autonomous workflow просыпается через domain event; `--interval` остаётся heartbeat fallback.
 

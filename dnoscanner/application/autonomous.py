@@ -104,7 +104,12 @@ class AutonomousService:
                         aggregate_version=updated.version,
                         actor=actor,
                         correlation_id=correlation_id,
-                        payload={"state": updated.state.value},
+                        payload={
+                            "state": updated.state.value,
+                            "reason": updated.close_reason,
+                            "action_kind": intent.action.kind,
+                            "target": intent.action.target,
+                        },
                     ),
                 )
             await uow.commit()

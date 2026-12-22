@@ -174,7 +174,8 @@ class ActionService:
                 await uow.approvals.add(workspace_id, approval)
             await uow.events.append(
                 workspace_id,
-                self._event(
+                await self._event(
+                    uow,
                     workspace_id,
                     execution,
                     "action.approval_requested" if approval is not None else "action.approved",
@@ -216,7 +217,7 @@ class ActionService:
             await uow.executions.save(workspace_id, execution, expected_execution_version)
             await uow.events.append(
                 workspace_id,
-                self._event(workspace_id, execution, "action.operator_approved", actor, correlation_id, now),
+                await self._event(uow, workspace_id, execution, "action.operator_approved", actor, correlation_id, now),
             )
             await uow.commit()
         decision = PolicyDecision(DecisionKind.ASK, execution.action_hash, approval.scope_version, "Approved", now)
@@ -248,7 +249,7 @@ class ActionService:
             await uow.executions.save(workspace_id, execution, expected_execution_version)
             await uow.events.append(
                 workspace_id,
-                self._event(workspace_id, execution, "action.operator_denied", actor, correlation_id, now),
+                await self._event(uow, workspace_id, execution, "action.operator_denied", actor, correlation_id, now),
             )
             await uow.commit()
         return execution
@@ -279,7 +280,7 @@ class ActionService:
             await uow.executions.save(workspace_id, execution, expected_execution_version)
             await uow.events.append(
                 workspace_id,
-                self._event(workspace_id, execution, "action.approval_expired", actor, correlation_id, now),
+                await self._event(uow, workspace_id, execution, "action.approval_expired", actor, correlation_id, now),
             )
             await uow.commit()
         return execution
@@ -310,7 +311,7 @@ class ActionService:
             await uow.executions.save(workspace_id, execution, expected_execution_version)
             await uow.events.append(
                 workspace_id,
-                self._event(workspace_id, execution, "action.cancelled", actor, correlation_id, now),
+                await self._event(uow, workspace_id, execution, "action.cancelled", actor, correlation_id, now),
             )
             await uow.commit()
         return execution
@@ -373,7 +374,7 @@ class ActionService:
             await uow.executions.save(workspace_id, execution, expected_execution_version)
             await uow.events.append(
                 workspace_id,
-                self._event(workspace_id, execution, "action.dispatched", actor, correlation_id, now),
+                await self._event(uow, workspace_id, execution, "action.dispatched", actor, correlation_id, now),
             )
             await uow.commit()
         return DispatchDecision(execution, decision)
@@ -428,7 +429,16 @@ class ActionService:
             await uow.executions.save(workspace_id, execution, expected_execution_version)
             await uow.events.append(
                 workspace_id,
-                self._event(workspace_id, execution, "action.succeeded", actor, correlation_id, now),
+                await self._event(
+                    uow,
+                    workspace_id,
+                    execution,
+                    "action.succeeded",
+                    actor,
+                    correlation_id,
+                    now,
+                    details={"observation_id": str(observation_id), "requests": actual.requests},
+                ),
             )
             await uow.commit()
         return execution
@@ -459,7 +469,7 @@ class ActionService:
             await uow.executions.save(workspace_id, execution, expected_execution_version)
             await uow.events.append(
                 workspace_id,
-                self._event(workspace_id, execution, "action.failed", actor, correlation_id, now),
+                await self._event(uow, workspace_id, execution, "action.failed", actor, correlation_id, now),
             )
             await uow.commit()
         return execution
@@ -484,7 +494,7 @@ class ActionService:
             await uow.executions.save(workspace_id, execution, expected_version)
             await uow.events.append(
                 workspace_id,
-                self._event(workspace_id, execution, event_type, actor, correlation_id, now),
+                await self._event(uow, workspace_id, execution, event_type, actor, correlation_id, now),
             )
             await uow.commit()
         return execution
@@ -528,7 +538,12 @@ class ActionService:
                     aggregate_version=updated.version,
                     actor=actor,
                     correlation_id=correlation_id,
-                    payload={"state": updated.state.value},
+                    payload={
+                        "state": updated.state.value,
+                        "reason": updated.close_reason,
+                        "action_kind": intent.action.kind,
+                        "target": intent.action.target,
+                    },
                 ),
             )
             await uow.commit()
@@ -581,8 +596,9 @@ class ActionService:
             return None
         return await self._approval(uow, workspace_id, execution.approval_id)
 
-    def _event(
+    async def _event(
         self,
+        uow: UnitOfWork,
         workspace_id: UUID,
         execution: ExecutionRecord,
         event_type: str,
@@ -591,6 +607,7 @@ class ActionService:
         now: datetime,
         details: dict[str, object] | None = None,
     ) -> EventEnvelope:
+        action = await uow.actions.get(workspace_id, execution.action_id)
         return EventEnvelope.create(
             event_type=event_type,
             schema_version=1,
@@ -605,6 +622,8 @@ class ActionService:
             payload={
                 "state": execution.state.value,
                 "action_id": str(execution.action_id),
+                "action_kind": action.spec.kind if action is not None else None,
+                "target": action.spec.target if action is not None else None,
                 "reason": execution.close_reason,
                 **(details or {}),
             },

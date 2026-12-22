@@ -47,5 +47,13 @@ class AnalystResult(BaseModel):
     telemetry: LLMCallTelemetry | None = None
 
 
+class AnalystExecutionError(RuntimeError):
+    def __init__(self, failure_kind: str, reason: str, telemetry: LLMCallTelemetry | None = None) -> None:
+        self.failure_kind = failure_kind
+        self.reason = reason
+        self.telemetry = telemetry
+        super().__init__(f"Analyst LLM failed ({failure_kind}): {reason}")
+
+
 class AnalystRuntime(Protocol):
     async def analyze(self, context: PlanningContext) -> AnalystResult: ...

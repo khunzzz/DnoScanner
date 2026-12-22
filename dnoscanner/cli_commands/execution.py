@@ -14,6 +14,7 @@ from dnoscanner.domain.ids import BudgetId
 from dnoscanner.infrastructure.temporal.autonomous import AutonomousWorkflow
 from dnoscanner.infrastructure.temporal.verification import VerificationWorkflow
 from dnoscanner.infrastructure.temporal.workflows import IntentWorkflow
+from dnoscanner.telemetry import redact_text, redact_value
 
 
 def register(cli: click.Group) -> None:
@@ -162,22 +163,35 @@ def register(cli: click.Group) -> None:
                 for event in snapshot.events:
                     if event.event_type in {"evidence.captured", "observation.recorded"} and not show_all:
                         continue
-                    click.echo(_format_watch_event(event))
+                    if state.json_output:
+                        payload = redact_value(event.model_dump(mode="json"))
+                        click.echo(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+                    else:
+                        click.echo(_format_watch_event(event))
                 cursor = snapshot.cursor
                 if once:
                     return
-                await asyncio.sleep(interval)
+                if not snapshot.events:
+                    await asyncio.sleep(interval)
 
         with contextlib.suppress(KeyboardInterrupt):
             asyncio.run(execute())
 
 
 def _format_watch_event(event: WatchEvent) -> str:
+    return redact_text(_render_watch_event(event))
+
+
+def _render_watch_event(event: WatchEvent) -> str:
     timestamp = event.occurred_at.strftime("%H:%M:%S")
     details = event.details
+    if event.event_type == "planning.started":
+        return f"{timestamp} PLAN LLM round started"
     if event.event_type.startswith("planning."):
-        lines = [f"{timestamp} PLAN {details.get('completion', 'started')}"]
-        if details.get("model_id"):
+        lines = [f"{timestamp} PLAN {details.get('completion') or event.event_type.rsplit('.', 1)[-1]}"]
+        if details.get("model_id") == "coverage-first-v1":
+            lines.append("  Mode: deterministic coverage; no LLM call")
+        elif details.get("model_id"):
             lines.append(f"  Model: {details['model_id']}")
         proposed = (
             f"hypotheses={details.get('proposal_hypotheses', 0)} "
@@ -188,22 +202,35 @@ def _format_watch_event(event: WatchEvent) -> str:
         if details.get("reason"):
             lines.append(f"  Reason: {details['reason']}")
         if details.get("planner_failure") or details.get("failure_reason"):
-            failure = details.get("failure_reason") or details["planner_failure"]
-            lines.append(f"  Failure: {failure}")
-        lines.append(
-            "  Tokens: "
-            f"input={details.get('input_tokens', 0)} output={details.get('output_tokens', 0)} "
-            f"cache={details.get('cache_read_tokens', 0)}; duration={details.get('duration_ms', 0)}ms"
-        )
+            kind = details.get("planner_failure") or "planner_error"
+            lines.append(f"  Failure: {kind}: {details.get('failure_reason') or 'no details'}")
+        if (
+            details.get("duration_ms")
+            or details.get("input_tokens")
+            or details.get("output_tokens")
+            or details.get("model_id")
+        ):
+            lines.append(
+                "  Tokens: "
+                f"input={details.get('input_tokens', 0)} output={details.get('output_tokens', 0)} "
+                f"cache={details.get('cache_read_tokens', 0)}; duration={details.get('duration_ms', 0)}ms"
+            )
         return "\n".join(lines)
     if event.event_type == "brief.started":
         return f"{timestamp} ANALYSIS started"
     if event.event_type == "brief.updated":
         return (
-            f"{timestamp} ANALYSIS\n"
-            f"  Updated: {details.get('research_tasks', 0)} research tasks, "
+            f"{timestamp} ANALYSIS completed ({details.get('model_id') or 'model'}, {details.get('duration_ms', 0)}ms)\n"
+            f"  Result: {details.get('abuse_cases', 0)} abuse cases, {details.get('research_tasks', 0)} research tasks, "
             f"{details.get('unknowns', 0)} unknowns\n"
+            f"  Tokens: input={details.get('input_tokens', 0)} output={details.get('output_tokens', 0)}\n"
             "  Read: uv run dnoscanner brief show --plain"
+        )
+    if event.event_type == "brief.failed":
+        return (
+            f"{timestamp} ERROR ANALYSIS failed ({details.get('failure_kind') or 'error'})\n"
+            f"  Reason: {details.get('reason') or 'unknown error'}\n"
+            f"  Model: {details.get('model_id') or '-'}; duration={details.get('duration_ms', 0)}ms"
         )
     if event.event_type == "intent.accepted":
         action = details.get("action_kind") or details.get("capture") or details.get("tool") or "action"
@@ -231,27 +258,51 @@ def _format_watch_event(event: WatchEvent) -> str:
     if event.event_type == "action.approved":
         return f"{timestamp} START {details.get('action_kind', 'action')} approved"
     if event.event_type == "action.dispatched":
-        return f"{timestamp} START {details.get('action_kind', 'action')} dispatched"
-    if event.event_type in {"action.failed", "action.approval_expired", "action.unknown_outcome"}:
-        reason = details.get("reason")
-        suffix = f"\n  {reason}" if reason else ""
-        if event.event_type == "action.approval_expired":
-            return f"{timestamp} ERROR approval expired{suffix}"
+        lines = [f"{timestamp} START {details.get('action_kind', 'action')} dispatched"]
+        if details.get("target"):
+            lines.append(f"  Target: {details['target']}")
+        return "\n".join(lines)
+    if event.event_type == "action.approval_expired":
+        return f"{timestamp} ERROR {details.get('action_kind', 'action')} approval expired"
+    if event.event_type in {"action.failed", "action.unknown_outcome"}:
+        action = details.get("action_kind") or "action"
         if event.event_type == "action.unknown_outcome":
-            return f"{timestamp} ERROR unknown outcome; reconciliation required{suffix}"
-        return f"{timestamp} ERROR action failed{suffix}"
+            lines = [f"{timestamp} ERROR {action} unknown outcome; reconciliation required"]
+        else:
+            lines = [f"{timestamp} ERROR {action} failed"]
+        if details.get("target"):
+            lines.append(f"  Target: {details['target']}")
+        lines.append(f"  Reason: {details.get('reason') or 'unspecified'}")
+        if event.event_type == "action.unknown_outcome":
+            lines.append("  Do not retry blindly; run reconciliation first")
+        return "\n".join(lines)
     if event.event_type == "action.operator_denied":
-        return f"{timestamp} DONE action denied by operator"
+        return f"{timestamp} DONE {details.get('action_kind', 'action')} denied by operator"
     if event.event_type == "action.cancelled":
+        action = details.get("action_kind", "action")
         reason = details.get("reason")
-        suffix = f"\n  {reason}" if reason else ""
-        return f"{timestamp} DONE action cancelled{suffix}"
+        suffix = f"\n  Reason: {reason}" if reason else ""
+        return f"{timestamp} DONE {action} cancelled{suffix}"
     if event.event_type == "action.operator_approved":
-        return f"{timestamp} START action approved by operator"
+        return f"{timestamp} START {details.get('action_kind', 'action')} approved by operator"
     if event.event_type == "action.succeeded":
-        return f"{timestamp} DONE action succeeded"
+        lines = [f"{timestamp} DONE {details.get('action_kind', 'action')} succeeded"]
+        if details.get("target"):
+            lines.append(f"  Target: {details['target']}")
+        if details.get("requests") is not None:
+            lines.append(f"  Requests: {details['requests']}")
+        return "\n".join(lines)
     if event.event_type == "intent.completed":
-        return f"{timestamp} DONE intent {details.get('state', 'completed')}"
+        state = details.get("state", "completed")
+        label = "DONE" if state == "completed" else "ERROR"
+        lines = [f"{timestamp} {label} intent {state}"]
+        if details.get("action_kind"):
+            lines.append(f"  Action: {details['action_kind']}")
+        if details.get("target"):
+            lines.append(f"  Target: {details['target']}")
+        if details.get("reason") and details["reason"] != state:
+            lines.append(f"  Reason: {details['reason']}")
+        return "\n".join(lines)
     if event.event_type == "target_profile.updated":
         return (
             f"{timestamp} PROFILE endpoints={details.get('endpoints', 0)} observations={details.get('observations', 0)}"

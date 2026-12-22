@@ -199,6 +199,8 @@ Events и observations
 
 `PlanningState` хранит state hash. Повторный вызов с неизменным состоянием не создаёт новый LLM request без `--force`. `worker run` публикует значимые domain events из PostgreSQL outbox как Temporal signals; bursts coalesce в одно wake-up. После завершённых intents или verifications следующий round выполняется сразу, а heartbeat остаётся fallback.
 
+`PlanningService` сначала предлагает deterministic coverage-first actions: начальный browser capture и baseline replay для unexplored templates. В этот контур входят безопасные методы и POST только из browser-form evidence; policy и approval применяются через общий execution path. LLM вызывается после исчерпания этих cells, а shadow mode пропускает deterministic execution.
+
 `ActionCatalog` добавляет в контекст только доступные action kinds, JSON Schemas и реальные request template references. PydanticAI adapter отклоняет unknown actions, невалидные parameters и чужие template IDs до создания domain intent.
 
 `ContextCompiler` заново собирает `ContextPacket` из role, goals, constraints, coverage, observations, evidence references и allowed tools. Intent и constraints сохраняются при token trimming. Повторные observations и artifact slices дедуплицируются; compaction metrics измеряют сохранность references.
@@ -297,7 +299,9 @@ Knowledge adapters поддерживают PostgreSQL FTS, pgvector schema mapp
 
 ## 14. Наблюдаемость и эксплуатация
 
-Structured logs и events используют correlation IDs. OpenTelemetry metrics включаются через OTLP/HTTP endpoint. Raw HTTP/DB auto-instrumentation и raw payload attributes не применяются.
+Structured logs и events используют correlation IDs. `configure_logging` в `dnoscanner/telemetry.py` подключается при старте CLI и пишет `JsonLogFormatter` (NDJSON) или `ConsoleLogFormatter` в stderr, чтобы не смешивать с `--json` stdout. Context variables (`bind_log_context`) связывают planning, analyst и Temporal activities по `correlation_id`, `engagement_id` и `action_id`. Форматтеры и события маскируют секреты (`redact_text`/`redact_value`).
+
+Ошибки LLM не маскируются пустыми результатами: analyst возвращает типизированный `AnalystExecutionError` и событие `brief.failed`, planner заполняет `failure_reason` (включая HTTP status/body и timeout) и переводит round в `degraded`, verifier сохраняет `inconclusive` с причиной в `notes` и warning-логом. Отдельно от stderr-логов PostgreSQL domain event log остаётся персистентным audit/потоком для `run logs`. OpenTelemetry metrics включаются через OTLP/HTTP endpoint. Raw HTTP/DB auto-instrumentation и raw payload attributes не применяются.
 
 Operational механизмы:
 

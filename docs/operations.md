@@ -153,6 +153,30 @@ Expired claim не может быть acknowledged прежним owner. Retrie
 
 Не повторяйте side-effecting request только из-за таймаута клиента.
 
+## Диагностика анализа и ошибок LLM
+
+События домена хранятся в PostgreSQL и доступны через `run logs` (`--json` даёт NDJSON). Оперативные runtime-логи пишутся процессами CLI и worker в stderr; для прода используйте `DNOSCANNER_TELEMETRY__LOG_FORMAT=json`, для отладки одного запуска — `--log-level DEBUG`.
+
+```bash
+uv run dnoscanner run logs --once
+uv run dnoscanner --json run logs --after CURSOR
+DNOSCANNER_TELEMETRY__LOG_FORMAT=json uv run dnoscanner worker run
+```
+
+Если анализ (`brief run`) не завершается, проверьте `run logs --once` на событие `brief.failed` или stderr запуска: причина больше не скрывается пустым summary.
+
+| Причина в логе | Что проверить |
+|---|---|
+| `HTTP 401` / `invalid credentials` | API key, `DNOSCANNER_AGENTS__API_KEY` / `API_KEY_FILE`, base URL провайдера. |
+| `HTTP 403` | Права ключа на модель и разрешение `ALLOW_TARGET_DATA`. |
+| `HTTP 404` | Имя `model` и `base_url` (проверьте `/v1` суффикс). |
+| `HTTP 429` | Rate limit или квоту провайдера; снизьте частоту раундов/параллелизм. |
+| `5xx` или `unavailable` без HTTP status | Доступность провайдера, сеть/egress proxy, повторяющиеся provider ошибки — пауза autonomous режима. |
+| `timeout` / `APITimeoutError` | Таймаут провайдера или сети; проверьте доступность endpoint и нагрузку worker. |
+| `schema_invalid` | Модель не укладывается в output schema или предлагает невалидные references/параметры; подробность в `failure_reason` (до 300 символов, redacted). |
+
+При `planner_failure` planning round уходит в `degraded` recovery и не принимает слепых интентов. Верификатор при недоступности LLM сохраняет безопасный `inconclusive` verdict и дописывает причину в `notes` (а также пишет warning в stderr). Секреты и sensitive ключи маскируются в обоих потоках, но не пересылайте raw provider bodies без проверки.
+
 ## Инцидент с remote worker
 
 1. Выполните drain через authenticated management API.

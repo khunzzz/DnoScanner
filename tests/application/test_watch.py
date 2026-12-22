@@ -161,3 +161,104 @@ async def test_watch_poll_is_incremental_and_projects_traffic(
     assert "Target: https://example.com" in rendered
     assert str(action_id) not in rendered
     assert approval.summary not in rendered
+
+
+@pytest.mark.asyncio
+async def test_run_logs_formats_rich_events_and_ndjson(
+    now: datetime,
+    scope: Scope,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = InMemoryState()
+    workspace_id = new_id()
+    engagement = Engagement.create(workspace_id, "shop", scope, created_at=now)
+
+    payloads = [
+        (
+            "action.succeeded",
+            {
+                "state": "succeeded",
+                "action_kind": "http.request",
+                "target": "https://example.com/account?token=secrettoken123",
+                "requests": 1,
+            },
+        ),
+        (
+            "intent.completed",
+            {
+                "state": "failed",
+                "reason": "upstream timeout",
+                "action_kind": "http.request",
+                "target": "https://example.com/pay",
+            },
+        ),
+        (
+            "brief.failed",
+            {
+                "failure_kind": "unavailable",
+                "reason": "HTTP 401: invalid credentials",
+                "model_id": "m",
+                "duration_ms": 15,
+            },
+        ),
+    ]
+    async with InMemoryUnitOfWork(state) as uow:
+        await uow.engagements.add(workspace_id, engagement)
+        for event_type, payload in payloads:
+            await uow.events.append(
+                workspace_id,
+                EventEnvelope.create(
+                    event_type=event_type,
+                    schema_version=1,
+                    occurred_at=now,
+                    workspace_id=workspace_id,
+                    engagement_id=engagement.id,
+                    aggregate_type="test",
+                    aggregate_id=new_id(),
+                    aggregate_version=1,
+                    actor="test",
+                    correlation_id=uuid4(),
+                    payload=payload,
+                ),
+            )
+        await uow.commit()
+
+    monkeypatch.setattr(
+        "dnoscanner.cli_commands.execution._container",
+        lambda state: SimpleNamespace(watch=WatchService(lambda: InMemoryUnitOfWork(state))),
+    )
+    service = WatchService(lambda: InMemoryUnitOfWork(state))
+    monkeypatch.setattr("dnoscanner.cli_commands.execution._container", lambda _state: SimpleNamespace(watch=service))
+
+    base = ["--workspace", str(workspace_id), "--engagement", str(engagement.id)]
+    text = await asyncio.to_thread(lambda: CliRunner().invoke(cli, [*base, "run", "logs", "--once"]))
+    assert text.exit_code == 0, text.output
+    assert "DONE http.request succeeded" in text.output
+    assert "ERROR intent failed" in text.output
+    assert "upstream timeout" in text.output
+    assert "ERROR ANALYSIS failed (unavailable)" in text.output
+    assert "HTTP 401: invalid credentials" in text.output
+    assert "secrettoken123" not in text.output
+
+    as_json = await asyncio.to_thread(lambda: CliRunner().invoke(cli, ["--json", *base, "run", "logs", "--once"]))
+    assert as_json.exit_code == 0, as_json.output
+    lines = [json.loads(line) for line in as_json.output.strip().splitlines()]
+    assert [item["event_type"] for item in lines] == ["action.succeeded", "intent.completed", "brief.failed"]
+    assert lines[0]["details"]["action_kind"] == "http.request"
+    assert lines[1]["details"]["reason"] == "upstream timeout"
+    assert "secrettoken123" not in as_json.output
+
+    from dnoscanner.cli_commands.execution import _format_watch_event
+
+    unknown = WatchEvent(
+        sequence=9,
+        event_id=uuid4(),
+        event_type="action.unknown_outcome",
+        occurred_at=now,
+        actor="executor",
+        summary="hidden",
+        details={"action_kind": "sandbox.exec", "target": "https://example.com", "reason": "timeout"},
+    )
+    rendered = _format_watch_event(unknown)
+    assert "unknown outcome; reconciliation required" in rendered
+    assert "Do not retry blindly" in rendered
